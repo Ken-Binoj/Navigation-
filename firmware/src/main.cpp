@@ -1,0 +1,952 @@
+#include <Arduino.h>
+#include <NimBLEDevice.h>
+#include <Wire.h>
+#include <math.h>
+
+#include "display_config.h"
+
+namespace {
+
+constexpr char kDeviceName[] = "ESP32-Nav";
+constexpr char kServiceUuid[] = "12345678-1234-1234-1234-1234567890ab";
+constexpr char kRouteCharacteristicUuid[] =
+    "12345678-1234-1234-1234-1234567890ac";
+constexpr size_t kMaxPayloadBytes = 199;
+constexpr size_t kMaxRoutePoints = 25;
+constexpr uint8_t kTouchAddress = 0x15;
+constexpr uint8_t kTouchSdaPin = 6;
+constexpr uint8_t kTouchSclPin = 7;
+constexpr uint8_t kTouchResetPin = 13;
+constexpr uint8_t kTouchInterruptPin = 5;
+constexpr uint32_t kTouchPollIntervalMs = 12;
+constexpr uint32_t kShadeIdleTimeoutMs = 5000;
+constexpr uint32_t kTouchDebounceMs = 300;
+constexpr uint32_t kShadeOpenGuardMs = 400;
+constexpr uint32_t kMaximumTapDurationMs = 700;
+constexpr size_t kMaxSmoothedRoutePoints =
+    2 + (kMaxRoutePoints - 2) * 9;
+
+struct RoutePoint {
+  int x;
+  int y;
+};
+
+struct SmoothedRoutePoint {
+  float x;
+  float y;
+};
+
+struct RouteData {
+  char arrow[3];
+  char distance[kMaxPayloadBytes + 1];
+  char label[kMaxPayloadBytes + 1];
+  RoutePoint points[kMaxRoutePoints];
+  size_t pointCount;
+};
+
+LGFX display;
+LGFX_Sprite frame(&display);
+RouteData route = {};
+char pendingPayload[kMaxPayloadBytes + 1] = {};
+size_t pendingPayloadLength = 0;
+volatile bool needsRedraw = false;
+char currentPlaceName[kMaxPayloadBytes + 1] = {};
+uint32_t placeBannerVisibleUntilMs = 0;
+bool wasTouching = false;
+bool touchStartedInShade = false;
+bool touchOpenedShade = false;
+int touchStartX = 0;
+bool shadeOpen = false;
+uint8_t shadeBrightnessPercent = 100;
+int touchStartY = 0;
+int touchCurrentX = 0;
+int touchCurrentY = 0;
+uint8_t lastGestureCode = 0;
+bool gestureBaselineEstablished = false;
+uint32_t lastPlaceTapAtMs = 0;
+uint32_t shadeOpenedAtMs = 0;
+uint32_t shadeVisibleUntilMs = 0;
+uint32_t lastTouchPollMs = 0;
+uint32_t touchStartedAtMs = 0;
+portMUX_TYPE payloadMux = portMUX_INITIALIZER_UNLOCKED;
+
+bool parseNumber(const char*& cursor, int& value) {
+  if (*cursor < '0' || *cursor > '9') {
+    return false;
+  }
+
+  value = 0;
+  while (*cursor >= '0' && *cursor <= '9') {
+    const int digit = *cursor - '0';
+    if (value > 24 || (value == 24 && digit > 0)) {
+      return false;
+    }
+    value = value * 10 + digit;
+    ++cursor;
+  }
+  return true;
+}
+
+bool isManeuver(const char* value, size_t length) {
+  if (length == 1) {
+    return value[0] == 'S' || value[0] == 'L' || value[0] == 'R' ||
+           value[0] == 'U' || value[0] == 'F';
+  }
+  return length == 2 && value[0] == 'O' && value[1] >= '1' &&
+         value[1] <= '6';
+}
+
+size_t utf8CharacterLength(uint8_t firstByte) {
+  if ((firstByte & 0x80) == 0) return 1;
+  if ((firstByte & 0xE0) == 0xC0) return 2;
+  if ((firstByte & 0xF0) == 0xE0) return 3;
+  if ((firstByte & 0xF8) == 0xF0) return 4;
+  return 1;
+}
+
+void copySanitizedLabel(const char* source, char* destination,
+                        size_t destinationSize) {
+  size_t outputLength = 0;
+  size_t characterCount = 0;
+  while (*source != '\0' && characterCount < 24 &&
+         outputLength + 1 < destinationSize) {
+    const uint8_t firstByte = static_cast<uint8_t>(*source);
+    if (firstByte == '|' || firstByte == ';') {
+      ++source;
+      continue;
+    }
+
+    const size_t characterLength = utf8CharacterLength(firstByte);
+    bool completeCharacter = true;
+    for (size_t byte = 0; byte < characterLength; ++byte) {
+      if (source[byte] == '\0') {
+        completeCharacter = false;
+        break;
+      }
+    }
+    if (!completeCharacter || outputLength + characterLength >= destinationSize) {
+      break;
+    }
+    memcpy(destination + outputLength, source, characterLength);
+    outputLength += characterLength;
+    source += characterLength;
+    ++characterCount;
+  }
+  destination[outputLength] = '\0';
+}
+
+bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
+  if (length == 0 || length > kMaxPayloadBytes) {
+    return false;
+  }
+
+  char text[kMaxPayloadBytes + 1];
+  memcpy(text, packet, length);
+  text[length] = '\0';
+
+  char* firstSeparator = strchr(text, '|');
+  if (firstSeparator == nullptr) {
+    return false;
+  }
+  const size_t maneuverLength = static_cast<size_t>(firstSeparator - text);
+  if (!isManeuver(text, maneuverLength)) {
+    return false;
+  }
+
+  char* secondSeparator = strchr(firstSeparator + 1, '|');
+  if (secondSeparator == nullptr || secondSeparator == firstSeparator + 1) {
+    return false;
+  }
+  char* thirdSeparator = strchr(secondSeparator + 1, '|');
+
+  const size_t distanceLength =
+      static_cast<size_t>(secondSeparator - (firstSeparator + 1));
+  if (distanceLength >= sizeof(parsed.distance)) {
+    return false;
+  }
+
+  RouteData candidate = {};
+  memcpy(candidate.arrow, text, maneuverLength);
+  candidate.arrow[maneuverLength] = '\0';
+  memcpy(candidate.distance, firstSeparator + 1, distanceLength);
+  candidate.distance[distanceLength] = '\0';
+
+  char* pointsEnd = thirdSeparator == nullptr ? text + length : thirdSeparator;
+  if (thirdSeparator != nullptr) {
+    *thirdSeparator = '\0';
+    copySanitizedLabel(thirdSeparator + 1, candidate.label,
+                       sizeof(candidate.label));
+  }
+  const char* cursor = secondSeparator + 1;
+  while (cursor < pointsEnd && *cursor != '\0') {
+    if (candidate.pointCount >= kMaxRoutePoints) {
+      return false;
+    }
+
+    RoutePoint& point = candidate.points[candidate.pointCount];
+    if (!parseNumber(cursor, point.x) || *cursor != ',') {
+      return false;
+    }
+    ++cursor;
+    if (!parseNumber(cursor, point.y)) {
+      return false;
+    }
+    ++candidate.pointCount;
+
+    if (cursor >= pointsEnd || *cursor == '\0') {
+      break;
+    }
+    if (*cursor != ';') {
+      return false;
+    }
+    ++cursor;
+    if (*cursor == '\0') {
+      return false;
+    }
+  }
+
+  const bool isArrival = candidate.arrow[0] == 'F';
+  if ((isArrival && candidate.pointCount != 0) ||
+      (!isArrival && candidate.pointCount == 0)) {
+    return false;
+  }
+  parsed = candidate;
+  return true;
+}
+
+void drawSegment(int x0, int y0, int x1, int y1, uint16_t color) {
+  frame.drawWideLine(x0, y0, x1, y1, 2.5f, color);
+  frame.fillCircle(x0, y0, 3, color);
+  frame.fillCircle(x1, y1, 3, color);
+}
+
+bool appendSmoothedRoutePoint(SmoothedRoutePoint* points, size_t& count,
+                              float x, float y) {
+  if (count >= kMaxSmoothedRoutePoints) {
+    Serial.println("Route smoothing point buffer overflow");
+    return false;
+  }
+  points[count++] = {x, y};
+  return true;
+}
+
+float routeDistance(const RoutePoint& first, const RoutePoint& second);
+
+void drawIconQuadraticSegment(float startX, float startY, float controlX,
+                              float controlY, float endX, float endY,
+                              uint16_t color) {
+  constexpr int kCurveSubsteps = 8;
+  float previousX = startX;
+  float previousY = startY;
+  for (int step = 1; step <= kCurveSubsteps; ++step) {
+    const float t = static_cast<float>(step) / kCurveSubsteps;
+    const float inverseT = 1.0f - t;
+    const float x = inverseT * inverseT * startX +
+                    2.0f * inverseT * t * controlX + t * t * endX;
+    const float y = inverseT * inverseT * startY +
+                    2.0f * inverseT * t * controlY + t * t * endY;
+    drawSegment(static_cast<int>(lroundf(previousX)),
+                static_cast<int>(lroundf(previousY)),
+                static_cast<int>(lroundf(x)), static_cast<int>(lroundf(y)),
+                color);
+    previousX = x;
+    previousY = y;
+  }
+}
+
+void drawSmoothedRouteSegment(const SmoothedRoutePoint& start,
+                              const SmoothedRoutePoint& end, uint16_t color,
+                              float radius, int jointRadius) {
+  frame.drawWideLine(start.x, start.y, end.x, end.y, radius, color);
+  frame.fillCircle(static_cast<int>(lroundf(start.x)),
+                   static_cast<int>(lroundf(start.y)), jointRadius, color);
+  frame.fillCircle(static_cast<int>(lroundf(end.x)),
+                   static_cast<int>(lroundf(end.y)), jointRadius, color);
+}
+
+void drawSmoothRoute() {
+  if (route.pointCount < 2) {
+    return;
+  }
+
+  SmoothedRoutePoint points[kMaxSmoothedRoutePoints];
+  size_t pointCount = 0;
+  if (!appendSmoothedRoutePoint(points, pointCount, route.points[0].x,
+                                route.points[0].y)) {
+    return;
+  }
+  for (size_t i = 1; i + 1 < route.pointCount; ++i) {
+    const RoutePoint& previous = route.points[i - 1];
+    const RoutePoint& vertex = route.points[i];
+    const RoutePoint& next = route.points[i + 1];
+    const float previousDistance = routeDistance(previous, vertex);
+    const float nextDistance = routeDistance(vertex, next);
+    const float radius = fminf(
+        fminf(0.28f * previousDistance, 0.28f * nextDistance), 14.0f);
+    if (radius <= 0.0f) {
+      if (!appendSmoothedRoutePoint(points, pointCount, vertex.x, vertex.y)) {
+        return;
+      }
+      continue;
+    }
+
+    const float beforeX =
+        vertex.x + (previous.x - vertex.x) * radius / previousDistance;
+    const float beforeY =
+        vertex.y + (previous.y - vertex.y) * radius / previousDistance;
+    const float afterX = vertex.x + (next.x - vertex.x) * radius / nextDistance;
+    const float afterY = vertex.y + (next.y - vertex.y) * radius / nextDistance;
+    if (!appendSmoothedRoutePoint(points, pointCount, beforeX, beforeY)) {
+      return;
+    }
+    constexpr int kCurveSubsteps = 8;
+    for (int step = 1; step <= kCurveSubsteps; ++step) {
+      const float t = static_cast<float>(step) / kCurveSubsteps;
+      const float inverseT = 1.0f - t;
+      const float x = inverseT * inverseT * beforeX +
+                      2.0f * inverseT * t * vertex.x + t * t * afterX;
+      const float y = inverseT * inverseT * beforeY +
+                      2.0f * inverseT * t * vertex.y + t * t * afterY;
+      if (!appendSmoothedRoutePoint(points, pointCount, x, y)) return;
+    }
+  }
+
+  const RoutePoint& last = route.points[route.pointCount - 1];
+  if (!appendSmoothedRoutePoint(points, pointCount, last.x, last.y)) return;
+
+  const uint16_t glow = frame.color565(0, 90, 110);
+  for (size_t i = 1; i < pointCount; ++i) {
+    drawSmoothedRouteSegment(points[i - 1], points[i], glow, 5.0f, 5);
+  }
+
+  const uint16_t core = frame.color565(0, 240, 255);
+  for (size_t i = 1; i < pointCount; ++i) {
+    drawSmoothedRouteSegment(points[i - 1], points[i], core, 3.0f, 3);
+  }
+}
+
+float routeDistance(const RoutePoint& first, const RoutePoint& second) {
+  const float dx = static_cast<float>(second.x - first.x);
+  const float dy = static_cast<float>(second.y - first.y);
+  return sqrtf(dx * dx + dy * dy);
+}
+
+void drawIconTriangle(int x1, int y1, int x2, int y2, int x3, int y3,
+                      uint16_t color) {
+  frame.fillTriangle(x1, y1, x2, y2, x3, y3, color);
+}
+
+void drawRoundabout(int exitNumber) {
+  constexpr uint16_t white = 0xFFFF;
+  constexpr float centerX = 120.0f;
+  constexpr float centerY = 33.0f;
+  constexpr float radius = 13.0f;
+  constexpr float pi = 3.14159265358979323846f;
+  constexpr int arcSteps = 6;
+  constexpr float startDegrees = 220.0f;
+  constexpr float endDegrees = 340.0f;
+
+  frame.drawCircle(120, 33, 15, white);
+  frame.drawCircle(120, 33, 14, white);
+  float previousX = centerX + radius * cosf(startDegrees * pi / 180.0f);
+  float previousY = centerY + radius * sinf(startDegrees * pi / 180.0f);
+  for (int step = 1; step <= arcSteps; ++step) {
+    const float degrees =
+        startDegrees + (endDegrees - startDegrees) * step / arcSteps;
+    const float radians = degrees * pi / 180.0f;
+    const float x = centerX + radius * cosf(radians);
+    const float y = centerY + radius * sinf(radians);
+    frame.drawWideLine(static_cast<int>(lroundf(previousX)),
+                       static_cast<int>(lroundf(previousY)),
+                       static_cast<int>(lroundf(x)),
+                       static_cast<int>(lroundf(y)), 2.0f, white);
+    previousX = x;
+    previousY = y;
+  }
+
+  const float endRadians = endDegrees * pi / 180.0f;
+  const float tipX = centerX + radius * cosf(endRadians);
+  const float tipY = centerY + radius * sinf(endRadians);
+  const float tangentX = -sinf(endRadians);
+  const float tangentY = cosf(endRadians);
+  const float baseX = tipX - tangentX * 4.0f;
+  const float baseY = tipY - tangentY * 4.0f;
+  const float normalX = cosf(endRadians) * 2.5f;
+  const float normalY = sinf(endRadians) * 2.5f;
+  drawIconTriangle(
+      static_cast<int>(lroundf(tipX)), static_cast<int>(lroundf(tipY)),
+      static_cast<int>(lroundf(baseX + normalX)),
+      static_cast<int>(lroundf(baseY + normalY)),
+      static_cast<int>(lroundf(baseX - normalX)),
+      static_cast<int>(lroundf(baseY - normalY)), white);
+  frame.drawWideLine(120, 48, 120, 54, 3.0f, white);
+
+  char exitText[] = {static_cast<char>('0' + exitNumber), '\0'};
+  frame.setTextSize(2);
+  frame.setTextColor(white, 0x0000);
+  frame.drawString(exitText, 120 - frame.textWidth(exitText) / 2, 25);
+}
+
+void drawArrow(const char* maneuver) {
+  if (maneuver[0] == 'O' && maneuver[1] >= '1' && maneuver[1] <= '6') {
+    drawRoundabout(maneuver[1] - '0');
+    return;
+  }
+
+  constexpr uint16_t white = 0xFFFF;
+  switch (maneuver[0]) {
+    case 'S':
+      drawSegment(120, 51, 120, 29, white);
+      drawIconTriangle(110, 29, 120, 16, 130, 29, white);
+      break;
+    case 'L':
+      drawSegment(135, 51, 135, 33, white);
+      drawIconQuadraticSegment(135.0f, 33.0f, 135.0f, 22.0f, 124.0f, 22.0f,
+                               white);
+      drawSegment(124, 22, 114, 22, white);
+      drawIconTriangle(114, 13, 100, 22, 114, 31, white);
+      break;
+    case 'R':
+      drawSegment(105, 51, 105, 33, white);
+      drawIconQuadraticSegment(105.0f, 33.0f, 105.0f, 22.0f, 116.0f, 22.0f,
+                               white);
+      drawSegment(116, 22, 126, 22, white);
+      drawIconTriangle(126, 13, 140, 22, 126, 31, white);
+      break;
+    case 'U':
+      drawSegment(108, 51, 108, 32, white);
+      drawIconQuadraticSegment(108.0f, 32.0f, 108.0f, 20.0f, 120.0f, 20.0f,
+                               white);
+      drawIconQuadraticSegment(120.0f, 20.0f, 132.0f, 20.0f, 132.0f, 32.0f,
+                               white);
+      drawSegment(132, 32, 132, 41, white);
+      drawIconTriangle(123, 41, 132, 52, 141, 41, white);
+      break;
+    case 'F':
+      frame.fillCircle(120, 26, 11, white);
+      drawIconTriangle(110, 29, 130, 29, 120, 51, white);
+      frame.fillCircle(120, 26, 4, 0x0000);
+      break;
+  }
+}
+
+void drawNavigationArrow() {
+  constexpr int centerX = 120;
+  constexpr int centerY = 185;
+  const uint16_t outline = frame.color565(15, 25, 30);
+  const uint16_t green = frame.color565(0, 230, 118);
+  frame.fillTriangle(centerX, centerY - 10, centerX - 9, centerY + 10,
+                     centerX, centerY + 4, outline);
+  frame.fillTriangle(centerX, centerY - 10, centerX, centerY + 4,
+                     centerX + 9, centerY + 10, outline);
+  frame.fillTriangle(centerX, centerY - 8, centerX - 7, centerY + 8,
+                     centerX, centerY + 3, green);
+  frame.fillTriangle(centerX, centerY - 8, centerX, centerY + 3,
+                     centerX + 7, centerY + 8, green);
+}
+
+void fitTextToWidth(const char* source, char* output, size_t outputSize,
+                    int maxWidth) {
+  size_t outputLength = 0;
+  const char* cursor = source;
+  output[0] = '\0';
+  while (*cursor != '\0') {
+    const size_t characterLength =
+        utf8CharacterLength(static_cast<uint8_t>(*cursor));
+    if (outputLength + characterLength + 1 >= outputSize) break;
+    memcpy(output + outputLength, cursor, characterLength);
+    outputLength += characterLength;
+    output[outputLength] = '\0';
+    if (frame.textWidth(output) > maxWidth) {
+      outputLength -= characterLength;
+      output[outputLength] = '\0';
+      break;
+    }
+    cursor += characterLength;
+  }
+
+  if (*cursor != '\0') {
+    while (outputLength > 0) {
+      char candidate[kMaxPayloadBytes + 1];
+      memcpy(candidate, output, outputLength + 1);
+      strncat(candidate, "...", sizeof(candidate) - strlen(candidate) - 1);
+      if (frame.textWidth(candidate) <= maxWidth) {
+        strlcpy(output, candidate, outputSize);
+        break;
+      }
+      --outputLength;
+      while (outputLength > 0 &&
+             (static_cast<uint8_t>(output[outputLength]) & 0xC0) == 0x80) {
+        --outputLength;
+      }
+      output[outputLength] = '\0';
+    }
+  }
+}
+
+void appendEllipsisWithinWidth(char* line, size_t lineSize, int maxWidth) {
+  size_t length = strlen(line);
+  if (length >= 3 && strcmp(line + length - 3, "...") == 0) {
+    line[length - 3] = '\0';
+  }
+  while (true) {
+    char candidate[kMaxPayloadBytes + 1];
+    strlcpy(candidate, line, sizeof(candidate));
+    strlcat(candidate, "...", sizeof(candidate));
+    if (frame.textWidth(candidate) <= maxWidth) {
+      strlcat(line, "...", lineSize);
+      return;
+    }
+
+    length = strlen(line);
+    if (length == 0) return;
+    size_t lastCharacter = length - 1;
+    while (lastCharacter > 0 &&
+           (static_cast<uint8_t>(line[lastCharacter]) & 0xC0) == 0x80) {
+      --lastCharacter;
+    }
+    line[lastCharacter] = '\0';
+  }
+}
+
+bool wrapDestination(const char* destination, int textSize, bool allowTruncation,
+                     char lines[3][kMaxPayloadBytes + 1]) {
+  memset(lines, 0, 3 * (kMaxPayloadBytes + 1));
+  frame.setTextSize(textSize);
+  char source[kMaxPayloadBytes + 1];
+  strlcpy(source, destination, sizeof(source));
+  int lineIndex = 0;
+  char* word = strtok(source, " ");
+  while (word != nullptr) {
+    char candidate[kMaxPayloadBytes + 1];
+    strlcpy(candidate, lines[lineIndex], sizeof(candidate));
+    if (candidate[0] != '\0') strlcat(candidate, " ", sizeof(candidate));
+    strlcat(candidate, word, sizeof(candidate));
+    if (frame.textWidth(candidate) <= 170) {
+      strlcpy(lines[lineIndex], candidate, sizeof(lines[lineIndex]));
+    } else {
+      if (lineIndex == 2) {
+        if (!allowTruncation) return false;
+        appendEllipsisWithinWidth(lines[lineIndex], sizeof(lines[lineIndex]), 170);
+        return true;
+      }
+      ++lineIndex;
+      fitTextToWidth(word, lines[lineIndex], sizeof(lines[lineIndex]), 170);
+      if (!allowTruncation && strcmp(lines[lineIndex], word) != 0) return false;
+      if (strcmp(lines[lineIndex], word) != 0) return true;
+    }
+    word = strtok(nullptr, " ");
+  }
+  if (lines[0][0] == '\0') strlcpy(lines[0], "Destination", sizeof(lines[0]));
+  return true;
+}
+
+void drawArrivalScreen() {
+  constexpr uint16_t green = 0x07E0;
+  frame.drawWideLine(100, 63, 113, 76, 6.0f, green);
+  frame.drawWideLine(113, 76, 141, 47, 6.0f, green);
+
+  frame.setTextDatum(MC_DATUM);
+  frame.setTextSize(2);
+  frame.setTextColor(0xFFFF, 0x0000);
+  frame.drawString("Arrived at", 120, 103);
+
+  frame.setTextColor(0x07FF, 0x0000);
+  char lines[3][kMaxPayloadBytes + 1] = {};
+  int textSize = 2;
+  if (!wrapDestination(route.label, textSize, false, lines)) {
+    textSize = 1;
+    wrapDestination(route.label, textSize, true, lines);
+  }
+  frame.setTextSize(textSize);
+  const int lineSpacing = textSize == 2 ? 22 : 15;
+  const int firstLineY = 137;
+  for (int line = 0; line < 3 && lines[line][0] != '\0'; ++line) {
+    frame.drawString(lines[line], 120, firstLineY + line * lineSpacing);
+  }
+  frame.setTextDatum(TL_DATUM);
+}
+
+void drawPlaceBanner() {
+  if (shadeOpen) return;
+  if (currentPlaceName[0] == '\0' ||
+      static_cast<int32_t>(placeBannerVisibleUntilMs - millis()) <= 0) {
+    return;
+  }
+
+  frame.fillRoundRect(12, 115, 100, 25, 8, 0x0841);
+  frame.drawRoundRect(12, 115, 100, 25, 8, 0x07FF);
+  frame.setTextSize(1);
+  frame.setTextColor(0xFFFF, 0x0841);
+  char visibleName[kMaxPayloadBytes + 1];
+  fitTextToWidth(currentPlaceName, visibleName, sizeof(visibleName), 82);
+  frame.drawString(visibleName, 20, 122);
+}
+
+void drawBrightnessShade() {
+  if (!shadeOpen) return;
+  constexpr uint16_t panel = 0x0841;
+  const uint16_t cyan = frame.color565(0, 240, 255);
+  frame.fillCircle(120, 88, 88, panel);
+
+  frame.drawCircle(82, 48, 8, 0xFFFF);
+  for (int angle = 0; angle < 360; angle += 45) {
+    const float radians = angle * 3.14159265f / 180.0f;
+    const int x0 = 82 + static_cast<int>(lroundf(12.0f * cosf(radians)));
+    const int y0 = 48 + static_cast<int>(lroundf(12.0f * sinf(radians)));
+    const int x1 = 82 + static_cast<int>(lroundf(17.0f * cosf(radians)));
+    const int y1 = 48 + static_cast<int>(lroundf(17.0f * sinf(radians)));
+    frame.drawLine(x0, y0, x1, y1, 0xFFFF);
+  }
+  frame.setTextDatum(MC_DATUM);
+  frame.setTextSize(2);
+  frame.setTextColor(0xFFFF);
+  char percentage[8];
+  snprintf(percentage, sizeof(percentage), "%u%%",
+           static_cast<unsigned int>(shadeBrightnessPercent));
+  frame.drawString(percentage, 137, 48);
+
+  const uint16_t track = frame.color565(45, 50, 58);
+  frame.fillRoundRect(42, 78, 156, 26, 13, track);
+  const int thumbX = map(shadeBrightnessPercent, 15, 100, 42, 198);
+  const int fillWidth = constrain(thumbX - 42, 0, 156);
+  if (fillWidth > 0) {
+    frame.fillRoundRect(42, 78, fillWidth, 26, 13, cyan);
+  }
+  frame.fillCircle(thumbX, 91, 12, 0xFFFF);
+  frame.fillRoundRect(102, 118, 36, 4, 2, 0xBDF7);
+  frame.setTextDatum(TL_DATUM);
+}
+
+void renderFrame() {
+  frame.fillScreen(0x0000);
+  frame.setClipRect(0, 0, 240, 240);
+
+  if (route.arrow[0] == 'F') {
+    drawArrivalScreen();
+  } else {
+    frame.setClipRect(0, 68, 240, 240);
+    drawSmoothRoute();
+
+    if (route.pointCount > 0) {
+      const RoutePoint& start = route.points[0];
+      const RoutePoint& finish = route.points[route.pointCount - 1];
+      drawNavigationArrow();
+      frame.fillCircle(finish.x, finish.y, 7, 0xF800);
+    }
+
+    frame.setClipRect(0, 0, 240, 240);
+    drawArrow(route.arrow);
+    frame.setTextSize(2);
+    frame.setTextColor(0xFFFF, 0x0000);
+    const int distanceX =
+        (240 - static_cast<int>(frame.textWidth(route.distance))) / 2;
+    frame.drawString(route.distance, distanceX, 62);
+    drawPlaceBanner();
+  }
+
+  drawBrightnessShade();
+  frame.pushSprite(0, 0);
+}
+
+class RouteCharacteristicCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* characteristic) override {
+    const std::string value = characteristic->getValue();
+    if (value.empty() || value.size() > kMaxPayloadBytes ||
+        value.find('\0') != std::string::npos) {
+      Serial.println("BLE packet rejected: invalid length or embedded NUL");
+      return;
+    }
+
+    portENTER_CRITICAL(&payloadMux);
+    memcpy(pendingPayload, value.data(), value.size());
+    pendingPayload[value.size()] = '\0';
+    pendingPayloadLength = value.size();
+    needsRedraw = true;
+    portEXIT_CRITICAL(&payloadMux);
+  }
+};
+
+class RouteServerCallbacks : public NimBLEServerCallbacks {
+  void onDisconnect(NimBLEServer* server) override {
+    (void)server;
+    NimBLEDevice::startAdvertising();
+  }
+};
+
+void initializeBle() {
+  NimBLEDevice::init(kDeviceName);
+  NimBLEDevice::setMTU(256);
+  NimBLEDevice::setSecurityAuth(false, false, false);
+
+  NimBLEServer* server = NimBLEDevice::createServer();
+  server->setCallbacks(new RouteServerCallbacks());
+
+  NimBLEService* service = server->createService(kServiceUuid);
+  NimBLECharacteristic* routeCharacteristic =
+      service->createCharacteristic(
+          kRouteCharacteristicUuid,
+          NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  routeCharacteristic->setCallbacks(new RouteCharacteristicCallbacks());
+  service->start();
+
+  NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+  advertising->setName(kDeviceName);
+  advertising->addServiceUUID(kServiceUuid);
+  advertising->setScanResponse(true);
+  advertising->start();
+}
+
+void initializeTouch() {
+  pinMode(kTouchResetPin, OUTPUT);
+  digitalWrite(kTouchResetPin, LOW);
+  delay(5);
+  digitalWrite(kTouchResetPin, HIGH);
+  delay(50);
+  pinMode(kTouchInterruptPin, INPUT_PULLUP);
+  Wire.begin(kTouchSdaPin, kTouchSclPin, 400000);
+}
+
+struct TouchSample {
+  uint8_t fingerCount;
+  uint8_t gestureCode;
+  int x;
+  int y;
+};
+
+bool readTouchRegister(uint8_t registerAddress, uint8_t* output,
+                       size_t outputLength) {
+  Wire.beginTransmission(kTouchAddress);
+  Wire.write(registerAddress);
+  if (Wire.endTransmission(false) != 0) return false;
+  const uint8_t received = Wire.requestFrom(
+      static_cast<uint8_t>(kTouchAddress),
+      static_cast<uint8_t>(outputLength));
+  if (received != outputLength) return false;
+  for (size_t index = 0; index < outputLength; ++index) {
+    const int value = Wire.read();
+    if (value < 0) return false;
+    output[index] = static_cast<uint8_t>(value);
+  }
+  return true;
+}
+
+bool readTouchSample(TouchSample& sample) {
+  uint8_t fingerCount = 0;
+  uint8_t gestureCode = 0;
+  uint8_t coordinates[4] = {};
+  if (!readTouchRegister(0x02, &fingerCount, 1) ||
+      !readTouchRegister(0x01, &gestureCode, 1) ||
+      !readTouchRegister(0x03, coordinates, sizeof(coordinates))) {
+    return false;
+  }
+  sample.fingerCount = fingerCount & 0x0F;
+  sample.gestureCode = gestureCode;
+  sample.x = ((coordinates[0] & 0x0F) << 8) | coordinates[1];
+  sample.y = ((coordinates[2] & 0x0F) << 8) | coordinates[3];
+  return true;
+}
+
+bool validTouchCoordinates(const TouchSample& sample) {
+  return sample.x >= 0 && sample.x <= 239 &&
+         sample.y >= 0 && sample.y <= 239;
+}
+
+void openBrightnessShade(uint32_t now) {
+  if (shadeOpen) return;
+  shadeOpen = true;
+  shadeOpenedAtMs = now;
+  shadeVisibleUntilMs = now + kShadeIdleTimeoutMs;
+  renderFrame();
+}
+
+void closeBrightnessShade() {
+  shadeOpen = false;
+  shadeVisibleUntilMs = 0;
+  renderFrame();
+}
+
+void updateBrightnessFromTouch(int x, uint32_t now) {
+  const uint8_t newPercent = static_cast<uint8_t>(
+      map(constrain(x, 42, 198), 42, 198, 15, 100));
+  shadeVisibleUntilMs = now + kShadeIdleTimeoutMs;
+  if (newPercent == shadeBrightnessPercent) return;
+  shadeBrightnessPercent = newPercent;
+  display.setBrightness(map(shadeBrightnessPercent, 15, 100, 35, 255));
+  renderFrame();
+}
+
+void handleTouchRelease(const TouchSample& sample, uint32_t now) {
+  const int movementX = touchCurrentX - touchStartX;
+  const int movementY = touchCurrentY - touchStartY;
+  const float totalMovement =
+      sqrtf(static_cast<float>(movementX * movementX + movementY * movementY));
+  const int deltaY = touchCurrentY - touchStartY;
+  const bool swipeDown = touchStartY < 70 && deltaY > 35;
+  const bool swipeUp = deltaY < -35;
+  const bool openedByThisGesture = touchOpenedShade;
+  const bool startedInShade = touchStartedInShade;
+  wasTouching = false;
+  touchStartedInShade = false;
+  touchOpenedShade = false;
+
+  if (shadeOpen) {
+    if (openedByThisGesture || now - shadeOpenedAtMs < kShadeOpenGuardMs) return;
+    if (swipeUp ||
+        (totalMovement < 15.0f && touchCurrentY > 125 &&
+         sample.fingerCount == 0)) {
+      closeBrightnessShade();
+    }
+    return;
+  }
+
+  if (startedInShade || swipeDown || swipeUp ||
+      sample.gestureCode == 0x01 || sample.gestureCode == 0x02) {
+    return;
+  }
+  if (totalMovement < 15.0f &&
+      now - touchStartedAtMs <= kMaximumTapDurationMs &&
+      (lastPlaceTapAtMs == 0 ||
+       now - lastPlaceTapAtMs >= kTouchDebounceMs) &&
+      currentPlaceName[0] != '\0') {
+    lastPlaceTapAtMs = now;
+    placeBannerVisibleUntilMs = now + 5000;
+    renderFrame();
+  }
+}
+
+void handleTouch() {
+  const uint32_t now = millis();
+  if (now - lastTouchPollMs < kTouchPollIntervalMs) return;
+  lastTouchPollMs = now;
+
+  TouchSample sample = {};
+  if (!readTouchSample(sample)) return;
+  if (!gestureBaselineEstablished) {
+    lastGestureCode = sample.gestureCode;
+    gestureBaselineEstablished = true;
+  }
+  const bool newGesture = sample.gestureCode != 0 &&
+      sample.gestureCode != lastGestureCode;
+  lastGestureCode = sample.gestureCode;
+  const bool touching =
+      sample.fingerCount > 0 && validTouchCoordinates(sample);
+
+  if (touching) {
+    touchCurrentX = sample.x;
+    touchCurrentY = sample.y;
+    if (!wasTouching) {
+      wasTouching = true;
+      touchStartX = sample.x;
+      touchStartY = sample.y;
+      touchStartedAtMs = now;
+      touchStartedInShade = shadeOpen;
+      touchOpenedShade = false;
+    }
+
+    const bool downwardSwipe =
+        touchStartY < 70 && sample.y - touchStartY > 35;
+    if (!shadeOpen &&
+        (downwardSwipe || (newGesture && sample.gestureCode == 0x01))) {
+      openBrightnessShade(now);
+      touchOpenedShade = true;
+      touchStartedInShade = true;
+    }
+    if (shadeOpen) {
+      shadeVisibleUntilMs = now + kShadeIdleTimeoutMs;
+      if (sample.y >= 78 && sample.y <= 104) {
+        updateBrightnessFromTouch(sample.x, now);
+      }
+    }
+    return;
+  }
+
+  if (sample.fingerCount == 0 && wasTouching) {
+    handleTouchRelease(sample, now);
+  } else if (sample.fingerCount == 0 && !wasTouching) {
+    if (newGesture && sample.gestureCode == 0x01 && !shadeOpen) {
+      openBrightnessShade(now);
+    } else if (
+        newGesture && sample.gestureCode == 0x02 && shadeOpen &&
+        now - shadeOpenedAtMs >= kShadeOpenGuardMs
+    ) {
+      closeBrightnessShade();
+    }
+  }
+}
+
+}  // namespace
+
+void setup() {
+  Serial.begin(115200);
+
+  display.init();
+  display.setBrightness(255);
+  frame.setColorDepth(16);
+  frame.setPsram(true);
+  if (frame.createSprite(240, 240) == nullptr) {
+    Serial.println("Fatal: could not allocate the display sprite in PSRAM");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  initializeTouch();
+
+  constexpr char kStartupPayload[] =
+      "R|0.5 km|65,185;85,155;115,165;135,120;175,95";
+  if (!parsePacket(kStartupPayload, sizeof(kStartupPayload) - 1, route)) {
+    Serial.println("Fatal: startup route payload is invalid");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  renderFrame();
+  initializeBle();
+}
+
+void loop() {
+  handleTouch();
+
+  char packet[kMaxPayloadBytes + 1];
+  size_t packetLength = 0;
+  bool hasPacket = false;
+
+  portENTER_CRITICAL(&payloadMux);
+  if (needsRedraw) {
+    packetLength = pendingPayloadLength;
+    memcpy(packet, pendingPayload, packetLength + 1);
+    needsRedraw = false;
+    hasPacket = true;
+  }
+  portEXIT_CRITICAL(&payloadMux);
+
+  if (hasPacket) {
+    RouteData parsed = {};
+    if (parsePacket(packet, packetLength, parsed)) {
+      if (parsed.arrow[0] != 'F' && parsed.label[0] != '\0' &&
+          strcmp(parsed.label, currentPlaceName) != 0) {
+        strlcpy(currentPlaceName, parsed.label, sizeof(currentPlaceName));
+        placeBannerVisibleUntilMs = millis() + 5000;
+      }
+      route = parsed;
+      renderFrame();
+    } else {
+      Serial.println("BLE packet rejected: malformed route payload");
+    }
+  }
+
+  if (placeBannerVisibleUntilMs != 0 &&
+      static_cast<int32_t>(placeBannerVisibleUntilMs - millis()) <= 0) {
+    placeBannerVisibleUntilMs = 0;
+    renderFrame();
+  }
+
+  if (shadeOpen &&
+      static_cast<int32_t>(millis() - shadeVisibleUntilMs) >= 0) {
+    shadeOpen = false;
+    shadeVisibleUntilMs = 0;
+    renderFrame();
+  }
+}

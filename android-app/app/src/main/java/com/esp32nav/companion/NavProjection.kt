@@ -1,0 +1,878 @@
+package com.esp32nav.companion
+
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+import java.util.Locale
+
+data class NavigationInstruction(
+    val arrow: String,
+    val distance: String
+)
+
+data class PixelPoint(
+    val x: Int,
+    val y: Int
+)
+
+data class SimulationSample(
+    val location: GeoPoint,
+    val bearingDegrees: Float
+)
+
+object NavProjection {
+    private val ROUNDABOUT_TYPES = setOf("roundabout", "rotary", "roundabout turn")
+    private const val EARTH_RADIUS_METERS = 6_371_000.0
+    private const val MIN_LOOKAHEAD_METERS = 100.0
+    private const val MAX_LOOKAHEAD_METERS = 280.0
+    private const val ZOOM_IN_DISTANCE_METERS = 100.0
+    private const val ZOOM_OUT_DISTANCE_METERS = 250.0
+    private const val CLOSE_TURN_DISTANCE_METERS = 100.0
+    private const val LOOKAHEAD_SMOOTHING_ALPHA = 0.15
+    private const val HEADING_LOOKAHEAD_METERS = 25.0
+    private const val USABLE_FORWARD_HEIGHT_PIXELS = 110.0
+    private const val VIEWPORT_LEFT = 15.0
+    private const val VIEWPORT_RIGHT = 225.0
+    private const val VIEWPORT_TOP = 68.0
+    private const val VIEWPORT_BOTTOM = 225.0
+    private const val SLICE_LOOKAHEAD_MULTIPLIER = 1.15
+    private const val MAX_PACKET_POINTS = 20
+    private const val MAX_PACKET_BYTES = 199
+    private const val MAX_LABEL_CHARACTERS = 24
+    private const val SIMPLIFICATION_TOLERANCE_PIXELS = 2.5
+    private const val ROUTE_SMOOTHING_ALPHA = 0.24
+    private const val ROUTE_RESET_DISTANCE_PIXELS = 80.0
+    private const val ROUTE_MATCH_BACKTRACK_WINDOW = 2
+    private const val ROUTE_MATCH_FORWARD_WINDOW = 25
+    private const val ROUTE_MATCH_FALLBACK_DISTANCE_METERS = 60.0
+
+    data class RouteMatch(
+        val routeIndex: Int,
+        val segmentFraction: Double,
+        val closestPoint: GeoPoint,
+        val perpendicularDistanceMeters: Double,
+        val segmentBearingDegrees: Float
+    )
+
+    class RouteProgressMatcher {
+        var lastMatchedRouteIndex: Int = 0
+            private set
+
+        fun match(currentLocation: GeoPoint, route: NavigationRoute): RouteMatch? {
+            val match = findRouteMatch(
+                currentLocation,
+                route.points,
+                (lastMatchedRouteIndex - ROUTE_MATCH_BACKTRACK_WINDOW).coerceAtLeast(0),
+                lastMatchedRouteIndex + ROUTE_MATCH_FORWARD_WINDOW
+            )
+            val selected = if (
+                match == null ||
+                match.perpendicularDistanceMeters > ROUTE_MATCH_FALLBACK_DISTANCE_METERS
+            ) {
+                findRouteMatch(currentLocation, route.points, 0, route.points.lastIndex)
+            } else {
+                match
+            }
+            if (selected != null) lastMatchedRouteIndex = selected.routeIndex
+            return selected
+        }
+
+        fun reset() {
+            lastMatchedRouteIndex = 0
+        }
+    }
+
+    fun buildPayload(
+        currentLocation: GeoPoint,
+        bearingDegrees: Float,
+        route: NavigationRoute,
+        matcher: RouteProgressMatcher? = null,
+        label: String = "",
+        arrivalLabel: String? = null
+    ): String {
+        if (arrivalLabel != null) {
+            return encodePayload(NavigationInstruction("F", "0 m"), emptyList(), arrivalLabel)
+        }
+        val instruction = upcomingInstruction(currentLocation, route, matcher)
+        val points = projectRoute(currentLocation, bearingDegrees, route, matcher)
+        return encodePayload(instruction, points, label)
+    }
+
+    class RoutePayloadSmoother {
+        private var previousPoints: List<PixelPoint>? = null
+        private var smoothedLookaheadMeters: Double? = null
+        val currentLookaheadMeters: Double?
+            get() = smoothedLookaheadMeters
+
+        fun buildPayload(
+            currentLocation: GeoPoint,
+            bearingDegrees: Float,
+            route: NavigationRoute,
+            matcher: RouteProgressMatcher? = null,
+            label: String = "",
+            arrivalLabel: String? = null
+        ): String {
+            if (arrivalLabel != null) {
+                previousPoints = emptyList()
+                return encodePayload(
+                    NavigationInstruction("F", "0 m"),
+                    emptyList(),
+                    arrivalLabel
+                )
+            }
+            val instruction = upcomingInstruction(currentLocation, route, matcher)
+            val targetLookahead =
+                desiredLookaheadRadiusMeters(currentLocation, route, matcher)
+            val previousLookahead = smoothedLookaheadMeters
+            val currentLookahead = if (previousLookahead == null) {
+                targetLookahead
+            } else {
+                previousLookahead +
+                    (targetLookahead - previousLookahead) * LOOKAHEAD_SMOOTHING_ALPHA
+            }
+            smoothedLookaheadMeters = currentLookahead
+
+            val projected = projectRoute(
+                currentLocation,
+                bearingDegrees,
+                route,
+                currentLookahead,
+                matcher
+            )
+            val stablePoints = stabilizeProjectedPoints(previousPoints, projected)
+            previousPoints = stablePoints
+            return encodePayload(instruction, stablePoints, label)
+        }
+    }
+
+    private fun encodePayload(
+        instruction: NavigationInstruction,
+        points: List<PixelPoint>,
+        label: String
+    ): String {
+        var payloadPoints = points
+        var payloadLabel = sanitizeLabel(label)
+        var payload = formatPayload(instruction, payloadPoints, payloadLabel)
+        while (payload.toByteArray(Charsets.UTF_8).size > MAX_PACKET_BYTES &&
+            payloadPoints.size > 2
+        ) {
+            val reduced = payloadPoints.filterIndexed { index, _ ->
+                index == 0 || index == payloadPoints.lastIndex || index % 2 == 0
+            }
+            payloadPoints = if (reduced.size < payloadPoints.size) {
+                reduced
+            } else {
+                listOf(payloadPoints.first(), payloadPoints.last())
+            }
+            payload = formatPayload(instruction, payloadPoints, payloadLabel)
+        }
+        while (payload.toByteArray(Charsets.UTF_8).size > MAX_PACKET_BYTES &&
+            payloadLabel.isNotEmpty()
+        ) {
+            val characterCount = payloadLabel.codePointCount(0, payloadLabel.length)
+            payloadLabel = truncateCodePoints(payloadLabel, characterCount - 1)
+            payload = formatPayload(instruction, payloadPoints, payloadLabel)
+        }
+        require(payload.toByteArray(Charsets.UTF_8).size <= MAX_PACKET_BYTES) {
+            "Navigation payload exceeds the 200-byte BLE limit"
+        }
+        return payload
+    }
+
+    fun sanitizeLabel(label: String): String {
+        val sanitized = label.filterNot { it == '|' || it == ';' }
+        val characterCount = sanitized.codePointCount(0, sanitized.length)
+        return if (characterCount > MAX_LABEL_CHARACTERS) {
+            truncateCodePoints(sanitized, MAX_LABEL_CHARACTERS - 3) + "..."
+        } else {
+            sanitized
+        }
+    }
+
+    private fun truncateCodePoints(value: String, maximum: Int): String {
+        if (maximum <= 0) return ""
+        val count = value.codePointCount(0, value.length)
+        if (count <= maximum) return value
+        val end = value.offsetByCodePoints(0, maximum)
+        return value.substring(0, end)
+    }
+
+    private fun stabilizeProjectedPoints(
+        previous: List<PixelPoint>?,
+        current: ProjectedRoute
+    ): List<PixelPoint> {
+        if (current.points.size < 2) return current.points
+        val resampledCurrent = resamplePoints(current.points, MAX_PACKET_POINTS)
+        val pinnedPoints = current.pinnedIndices.map(current.points::get)
+        if (previous == null || previous.size < 2) {
+            return restorePinnedPoints(resampledCurrent, pinnedPoints)
+        }
+
+        val resampledPrevious = resamplePoints(previous, MAX_PACKET_POINTS)
+        val previousEnd = resampledPrevious.last()
+        val currentEnd = resampledCurrent.last()
+        if (pixelDistance(previousEnd, currentEnd) > ROUTE_RESET_DISTANCE_PIXELS) {
+            return restorePinnedPoints(resampledCurrent, pinnedPoints)
+        }
+
+        val smoothed = resampledCurrent.mapIndexed { index, target ->
+            if (index == 0) {
+                target
+            } else {
+                val old = resampledPrevious[index]
+                PixelPoint(
+                    x = (old.x + (target.x - old.x) * ROUTE_SMOOTHING_ALPHA)
+                        .roundToInt().coerceIn(0, 240),
+                    y = (old.y + (target.y - old.y) * ROUTE_SMOOTHING_ALPHA)
+                        .roundToInt().coerceIn(0, 240)
+                )
+            }
+        }
+        return restorePinnedPoints(smoothed, pinnedPoints)
+    }
+
+    private fun restorePinnedPoints(
+        points: List<PixelPoint>,
+        pinnedPoints: List<PixelPoint>
+    ): List<PixelPoint> {
+        if (points.size < 3 || pinnedPoints.isEmpty()) return points
+        val result = points.toMutableList()
+        val usedIndices = mutableSetOf(0, result.lastIndex)
+        for (pinned in pinnedPoints) {
+            val closestIndex = result.indices
+                .filterNot(usedIndices::contains)
+                .minByOrNull { pixelDistance(result[it], pinned) }
+                ?: break
+            result[closestIndex] = pinned
+            usedIndices += closestIndex
+        }
+        return result
+    }
+
+    private fun resamplePoints(points: List<PixelPoint>, count: Int): List<PixelPoint> {
+        if (points.size <= 1) return points
+        val segmentLengths = points.zipWithNext { first, second ->
+            pixelDistance(first, second)
+        }
+        val totalLength = segmentLengths.sum()
+        if (totalLength == 0.0) return List(count) { points.first() }
+
+        return List(count) { sampleIndex ->
+            if (sampleIndex == 0) return@List points.first()
+            if (sampleIndex == count - 1) return@List points.last()
+            val targetLength = totalLength * sampleIndex / (count - 1)
+            var traversed = 0.0
+            for (segmentIndex in segmentLengths.indices) {
+                val length = segmentLengths[segmentIndex]
+                if (targetLength <= traversed + length ||
+                    segmentIndex == segmentLengths.lastIndex
+                ) {
+                    val fraction = if (length == 0.0) 0.0 else
+                        ((targetLength - traversed) / length).coerceIn(0.0, 1.0)
+                    val start = points[segmentIndex]
+                    val end = points[segmentIndex + 1]
+                    return@List PixelPoint(
+                        x = (start.x + (end.x - start.x) * fraction).roundToInt(),
+                        y = (start.y + (end.y - start.y) * fraction).roundToInt()
+                    )
+                }
+                traversed += length
+            }
+            points.last()
+        }
+    }
+
+    private fun pixelDistance(first: PixelPoint, second: PixelPoint): Double =
+        hypot((second.x - first.x).toDouble(), (second.y - first.y).toDouble())
+
+    fun upcomingInstruction(
+        currentLocation: GeoPoint,
+        route: NavigationRoute,
+        matcher: RouteProgressMatcher? = null
+    ): NavigationInstruction {
+        if (route.points.isEmpty()) return NavigationInstruction("F", "0 m")
+
+        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        val upcoming = route.steps.firstOrNull {
+            it.type != "depart" && it.routePointIndex > progress.segmentIndex
+        }
+        val distanceToEnd = remainingDistance(progress, route.points, route.points.lastIndex)
+        if (upcoming == null) {
+            return if (distanceToEnd <= 25.0) {
+                NavigationInstruction("F", "0 m")
+            } else {
+                NavigationInstruction("S", formatDistance(distanceToEnd))
+            }
+        }
+
+        val distanceToManeuver =
+            remainingDistance(progress, route.points, upcoming.routePointIndex)
+        if (upcoming.type == "arrive") {
+            return if (distanceToManeuver <= 25.0) {
+                NavigationInstruction("F", "0 m")
+            } else {
+                NavigationInstruction("S", formatDistance(distanceToManeuver))
+            }
+        }
+        return NavigationInstruction(
+            arrow = maneuverCode(upcoming.type, upcoming.modifier, upcoming.exit),
+            distance = formatDistance(distanceToManeuver)
+        )
+    }
+
+    fun projectRoute(
+        currentLocation: GeoPoint,
+        bearingDegrees: Float,
+        route: NavigationRoute,
+        matcher: RouteProgressMatcher? = null
+    ): List<PixelPoint> =
+        projectRoute(
+            currentLocation,
+            bearingDegrees,
+            route,
+            desiredLookaheadRadiusMeters(currentLocation, route, matcher),
+            matcher
+        ).points
+
+    internal fun desiredLookaheadRadiusMeters(
+        currentLocation: GeoPoint,
+        route: NavigationRoute,
+        matcher: RouteProgressMatcher? = null
+    ): Double {
+        if (route.points.size < 2) return MAX_LOOKAHEAD_METERS
+        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        val upcoming = route.steps.filter {
+            it.type != "depart" && it.type != "arrive" &&
+                it.routePointIndex > progress.segmentIndex
+        }
+        val next = upcoming.firstOrNull() ?: return MAX_LOOKAHEAD_METERS
+        val distanceToNext = distanceToNextTurnMeters(currentLocation, route, matcher)
+            ?: return MAX_LOOKAHEAD_METERS
+        val hasCloseFollowup = upcoming.getOrNull(1)?.let { following ->
+            distanceBetweenRoutePoints(
+                route.points,
+                next.routePointIndex,
+                following.routePointIndex
+            ) <= CLOSE_TURN_DISTANCE_METERS
+        } == true
+
+        if (distanceToNext <= ZOOM_IN_DISTANCE_METERS || hasCloseFollowup) {
+            return MIN_LOOKAHEAD_METERS
+        }
+        if (distanceToNext >= ZOOM_OUT_DISTANCE_METERS) {
+            return MAX_LOOKAHEAD_METERS
+        }
+        val progressBetweenThresholds =
+            (distanceToNext - ZOOM_IN_DISTANCE_METERS) /
+                (ZOOM_OUT_DISTANCE_METERS - ZOOM_IN_DISTANCE_METERS)
+        return MIN_LOOKAHEAD_METERS +
+            (MAX_LOOKAHEAD_METERS - MIN_LOOKAHEAD_METERS) * progressBetweenThresholds
+    }
+
+    fun distanceToNextTurnMeters(
+        currentLocation: GeoPoint,
+        route: NavigationRoute,
+        matcher: RouteProgressMatcher? = null
+    ): Double? {
+        if (route.points.size < 2) return null
+        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        val nextTurn = route.steps.firstOrNull {
+            it.type != "depart" && it.type != "arrive" &&
+                it.routePointIndex > progress.segmentIndex
+        } ?: return null
+        return remainingDistance(progress, route.points, nextTurn.routePointIndex)
+    }
+
+    private fun projectRoute(
+        currentLocation: GeoPoint,
+        bearingDegrees: Float,
+        route: NavigationRoute,
+        lookaheadRadiusMeters: Double,
+        matcher: RouteProgressMatcher? = null
+    ): ProjectedRoute {
+        if (route.points.isEmpty()) {
+            return ProjectedRoute(listOf(PixelPoint(120, 185)), emptySet())
+        }
+
+        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        val routeSlice = sliceRoute(
+            currentLocation,
+            progress,
+            route.points,
+            route.steps,
+            lookaheadRadiusMeters * SLICE_LOOKAHEAD_MULTIPLIER
+        )
+        val pixelsPerMeter =
+            USABLE_FORWARD_HEIGHT_PIXELS / lookaheadRadiusMeters.coerceAtLeast(1.0)
+        val projectedCoordinates = routeSlice.points.map { point ->
+            val (east, north) = localMeters(currentLocation, point)
+            val bearing = Math.toRadians(bearingDegrees.toDouble())
+            val rightMeters = east * cos(bearing) - north * sin(bearing)
+            val forwardMeters = east * sin(bearing) + north * cos(bearing)
+            ScreenCoordinate(
+                x = 120.0 + rightMeters * pixelsPerMeter,
+                y = 185.0 - forwardMeters * pixelsPerMeter
+            )
+        }
+        val visible = clipProjectedRoute(projectedCoordinates)
+        val pinnedIndices = routeSlice.pinnedIndices.mapNotNull(visible.sourceToVisibleIndex::get)
+        val simplified = simplifyToLimit(
+            visible.points,
+            MAX_PACKET_POINTS,
+            pinnedIndices.toSet(),
+            SIMPLIFICATION_TOLERANCE_PIXELS
+        )
+        val simplifiedPinnedIndices = simplified.indices.filter { index ->
+            pinnedIndices.any { pinned -> visible.points.getOrNull(pinned) == simplified[index] }
+        }.toSet()
+        return ProjectedRoute(simplified, simplifiedPinnedIndices)
+    }
+
+    private fun clipProjectedRoute(coordinates: List<ScreenCoordinate>): VisibleRoute {
+        if (coordinates.isEmpty()) {
+            return VisibleRoute(listOf(PixelPoint(120, 185)), emptyMap())
+        }
+
+        val points = mutableListOf(PixelPoint(120, 185))
+        val sourceToVisibleIndex = mutableMapOf<Int, Int>()
+        var previous = ScreenCoordinate(120.0, 185.0)
+        for (sourceIndex in 1 until coordinates.size) {
+            val endpoint = coordinates[sourceIndex]
+            val endpointInside = endpoint.isInsideViewport()
+            val clippedEndpoint = if (endpointInside) endpoint else {
+                endpoint.clipExitFrom(previous)
+            } ?: break
+            val pixel = PixelPoint(
+                clippedEndpoint.x.roundToInt(),
+                clippedEndpoint.y.roundToInt()
+            )
+            if (pixel != points.last()) points += pixel
+            if (endpointInside) {
+                sourceToVisibleIndex[sourceIndex] = points.lastIndex
+                previous = endpoint
+            } else {
+                break
+            }
+        }
+        return VisibleRoute(points, sourceToVisibleIndex)
+    }
+
+    private fun ScreenCoordinate.isInsideViewport(): Boolean =
+        x in VIEWPORT_LEFT..VIEWPORT_RIGHT && y in VIEWPORT_TOP..VIEWPORT_BOTTOM
+
+    private fun ScreenCoordinate.clipExitFrom(start: ScreenCoordinate): ScreenCoordinate? {
+        val deltaX = x - start.x
+        val deltaY = y - start.y
+        var fraction = 1.0
+
+        if (x > VIEWPORT_RIGHT && deltaX > 0.0) {
+            fraction = min(fraction, (VIEWPORT_RIGHT - start.x) / deltaX)
+        } else if (x < VIEWPORT_LEFT && deltaX < 0.0) {
+            fraction = min(fraction, (VIEWPORT_LEFT - start.x) / deltaX)
+        }
+        if (y > VIEWPORT_BOTTOM && deltaY > 0.0) {
+            fraction = min(fraction, (VIEWPORT_BOTTOM - start.y) / deltaY)
+        } else if (y < VIEWPORT_TOP && deltaY < 0.0) {
+            fraction = min(fraction, (VIEWPORT_TOP - start.y) / deltaY)
+        }
+
+        if (fraction !in 0.0..1.0) return null
+        return ScreenCoordinate(
+            x = start.x + deltaX * fraction,
+            y = start.y + deltaY * fraction
+        )
+    }
+
+    fun positionAtProgress(route: List<GeoPoint>, progress: Float): SimulationSample {
+        if (route.isEmpty()) return SimulationSample(GeoPoint(0.0, 0.0), 0f)
+        if (route.size == 1) return SimulationSample(route.first(), 0f)
+
+        val segmentLengths = route.zipWithNext { a, b -> distanceMeters(a, b) }
+        val totalDistance = segmentLengths.sum()
+        if (totalDistance <= 0.0) return SimulationSample(route.first(), 0f)
+
+        val targetDistance = totalDistance * progress.coerceIn(0f, 1f)
+        val location = pointAtDistance(route, segmentLengths, targetDistance)
+        val lookAheadDistance = min(totalDistance, targetDistance + HEADING_LOOKAHEAD_METERS)
+        val bearing = if (lookAheadDistance > targetDistance) {
+            bearingBetween(location, pointAtDistance(route, segmentLengths, lookAheadDistance))
+        } else {
+            val lookBehindDistance = max(0.0, targetDistance - HEADING_LOOKAHEAD_METERS)
+            bearingBetween(pointAtDistance(route, segmentLengths, lookBehindDistance), location)
+        }
+        return SimulationSample(location, normalizeBearing(bearing.toFloat()))
+    }
+
+    fun shortestAngleDelta(fromDegrees: Float, toDegrees: Float): Float =
+        ((normalizeBearing(toDegrees) - normalizeBearing(fromDegrees) + 540f) % 360f) - 180f
+
+    fun normalizeBearing(degrees: Float): Float = ((degrees % 360f) + 360f) % 360f
+
+    fun formatDistance(distanceMeters: Double): String =
+        if (distanceMeters >= 1_000.0) {
+            String.format(Locale.US, "%.1f km", distanceMeters / 1_000.0)
+        } else {
+            "${distanceMeters.coerceAtLeast(0.0).toInt()} m"
+        }
+
+    fun distanceMetersBetween(first: GeoPoint, second: GeoPoint): Double =
+        distanceMeters(first, second)
+
+    private fun formatPayload(
+        instruction: NavigationInstruction,
+        points: List<PixelPoint>,
+        label: String
+    ): String = buildString {
+        append(instruction.arrow)
+        append('|')
+        append(instruction.distance)
+        append('|')
+        append(points.joinToString(";") { "${it.x},${it.y}" })
+        append('|')
+        append(label)
+    }
+
+    private fun maneuverCode(type: String, modifier: String, exit: Int): String {
+        if (type == "arrive") return "F"
+        if (type in ROUNDABOUT_TYPES) return "O${exit.coerceIn(1, 6)}"
+        if (type == "uturn" || modifier.contains("uturn", ignoreCase = true)) return "U"
+        return when {
+            modifier.contains("left", ignoreCase = true) -> "L"
+            modifier.contains("right", ignoreCase = true) -> "R"
+            else -> "S"
+        }
+    }
+
+    private fun sliceRoute(
+        currentLocation: GeoPoint,
+        progress: RouteProgress,
+        route: List<GeoPoint>,
+        steps: List<RouteStep>,
+        lookaheadRadiusMeters: Double
+    ): RouteSlice {
+        val result = mutableListOf(currentLocation)
+        if (route.size == 1) return RouteSlice(result, emptySet())
+
+        val routeIndexToSliceIndex = mutableMapOf<Int, Int>()
+        var previous = progress.closestPoint
+        var distanceAhead = 0.0
+        for (index in progress.segmentIndex + 1 until route.size) {
+            val next = route[index]
+            val segmentDistance = distanceMeters(previous, next)
+            if (distanceAhead + segmentDistance > lookaheadRadiusMeters) {
+                val fraction = if (segmentDistance == 0.0) 0.0 else {
+                    ((lookaheadRadiusMeters - distanceAhead) / segmentDistance).coerceIn(0.0, 1.0)
+                }
+                result += GeoPoint(
+                    latitude = previous.latitude + (next.latitude - previous.latitude) * fraction,
+                    longitude = previous.longitude + (next.longitude - previous.longitude) * fraction
+                )
+                break
+            }
+            result += next
+            routeIndexToSliceIndex[index] = result.lastIndex
+            distanceAhead += segmentDistance
+            previous = next
+            if (distanceAhead >= lookaheadRadiusMeters) break
+        }
+
+        val pinnedIndices = steps.asSequence()
+            .filter { it.type != "depart" && it.type != "arrive" }
+            .mapNotNull { routeIndexToSliceIndex[it.routePointIndex] }
+            .toSet()
+        return RouteSlice(result, pinnedIndices)
+    }
+
+    private data class RouteProgress(
+        val segmentIndex: Int,
+        val segmentFraction: Double,
+        val closestPoint: GeoPoint,
+        val perpendicularDistanceMeters: Double = 0.0
+    )
+
+    private data class RouteSlice(
+        val points: List<GeoPoint>,
+        val pinnedIndices: Set<Int>
+    )
+
+    private data class ProjectedRoute(
+        val points: List<PixelPoint>,
+        val pinnedIndices: Set<Int>
+    )
+
+    private data class ScreenCoordinate(val x: Double, val y: Double)
+
+    private data class VisibleRoute(
+        val points: List<PixelPoint>,
+        val sourceToVisibleIndex: Map<Int, Int>
+    )
+
+    private fun closestRouteProgress(
+        location: GeoPoint,
+        route: List<GeoPoint>,
+        matcher: RouteProgressMatcher? = null
+    ): RouteProgress {
+        if (route.size == 1) return RouteProgress(0, 0.0, route.first())
+
+        val matched = matcher?.match(location, NavigationRoute(route, emptyList()))
+        if (matched != null) {
+            return RouteProgress(
+                matched.routeIndex,
+                matched.segmentFraction,
+                matched.closestPoint,
+                matched.perpendicularDistanceMeters
+            )
+        }
+
+        return closestRouteProgressInRange(location, route, 0, route.lastIndex - 1)
+    }
+
+    private fun closestRouteProgressInRange(
+        location: GeoPoint,
+        route: List<GeoPoint>,
+        firstSegmentIndex: Int,
+        lastSegmentIndex: Int
+    ): RouteProgress {
+        if (route.size == 1) return RouteProgress(0, 0.0, route.first())
+
+        var bestProgress = RouteProgress(0, 0.0, route.first())
+        var bestDistanceSquared = Double.POSITIVE_INFINITY
+        for (index in firstSegmentIndex.coerceIn(0, route.lastIndex - 1)..lastSegmentIndex.coerceIn(
+            0,
+            route.lastIndex - 1
+        )) {
+            val (startEast, startNorth) = localMeters(location, route[index])
+            val (endEast, endNorth) = localMeters(location, route[index + 1])
+            val deltaEast = endEast - startEast
+            val deltaNorth = endNorth - startNorth
+            val lengthSquared = deltaEast * deltaEast + deltaNorth * deltaNorth
+            val fraction = if (lengthSquared == 0.0) 0.0 else {
+                (-(startEast * deltaEast + startNorth * deltaNorth) / lengthSquared)
+                    .coerceIn(0.0, 1.0)
+            }
+            val projectedEast = startEast + deltaEast * fraction
+            val projectedNorth = startNorth + deltaNorth * fraction
+            val distanceSquared =
+                projectedEast * projectedEast + projectedNorth * projectedNorth
+            if (distanceSquared < bestDistanceSquared) {
+                bestDistanceSquared = distanceSquared
+                val start = route[index]
+                val end = route[index + 1]
+                bestProgress = RouteProgress(
+                    segmentIndex = index,
+                    segmentFraction = fraction,
+                    closestPoint = GeoPoint(
+                        latitude = start.latitude + (end.latitude - start.latitude) * fraction,
+                        longitude = start.longitude + (end.longitude - start.longitude) * fraction
+                    ),
+                    perpendicularDistanceMeters = sqrt(distanceSquared)
+                )
+            }
+        }
+        return bestProgress
+    }
+
+    private fun findRouteMatch(
+        currentLocation: GeoPoint,
+        route: List<GeoPoint>,
+        firstSegmentIndex: Int,
+        lastSegmentIndex: Int
+    ): RouteMatch? {
+        if (route.size < 2) return null
+        val progress = closestRouteProgressInRange(
+            currentLocation,
+            route,
+            firstSegmentIndex,
+            lastSegmentIndex
+        )
+        val segmentEnd = route[(progress.segmentIndex + 1).coerceAtMost(route.lastIndex)]
+        return RouteMatch(
+            routeIndex = progress.segmentIndex,
+            segmentFraction = progress.segmentFraction,
+            closestPoint = progress.closestPoint,
+            perpendicularDistanceMeters = progress.perpendicularDistanceMeters,
+            segmentBearingDegrees = bearingBetween(progress.closestPoint, segmentEnd).toFloat()
+        )
+    }
+
+    private fun remainingDistance(
+        progress: RouteProgress,
+        route: List<GeoPoint>,
+        targetIndex: Int
+    ): Double {
+        if (route.size < 2 || targetIndex <= progress.segmentIndex) return 0.0
+        val firstEnd = route[progress.segmentIndex + 1]
+        var distance = distanceMeters(progress.closestPoint, firstEnd)
+        for (index in progress.segmentIndex + 1 until min(targetIndex, route.lastIndex)) {
+            distance += distanceMeters(route[index], route[index + 1])
+        }
+        return distance
+    }
+
+    private fun distanceBetweenRoutePoints(
+        route: List<GeoPoint>,
+        firstIndex: Int,
+        secondIndex: Int
+    ): Double {
+        if (route.size < 2) return 0.0
+        val start = min(firstIndex, secondIndex).coerceIn(0, route.lastIndex)
+        val end = max(firstIndex, secondIndex).coerceIn(0, route.lastIndex)
+        return (start until end).sumOf { index ->
+            distanceMeters(route[index], route[index + 1])
+        }
+    }
+
+    private fun localMeters(origin: GeoPoint, point: GeoPoint): Pair<Double, Double> {
+        val latitudeRadians = Math.toRadians((origin.latitude + point.latitude) / 2.0)
+        val east = Math.toRadians(point.longitude - origin.longitude) *
+            EARTH_RADIUS_METERS * cos(latitudeRadians)
+        val north = Math.toRadians(point.latitude - origin.latitude) * EARTH_RADIUS_METERS
+        return east to north
+    }
+
+    private fun distanceMeters(first: GeoPoint, second: GeoPoint): Double {
+        val (east, north) = localMeters(first, second)
+        return hypot(east, north)
+    }
+
+    private fun bearingBetween(start: GeoPoint, end: GeoPoint): Double {
+        val latitude1 = Math.toRadians(start.latitude)
+        val latitude2 = Math.toRadians(end.latitude)
+        val longitudeDelta = Math.toRadians(end.longitude - start.longitude)
+        val y = sin(longitudeDelta) * cos(latitude2)
+        val x = cos(latitude1) * sin(latitude2) -
+            sin(latitude1) * cos(latitude2) * cos(longitudeDelta)
+        return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+    }
+
+    private fun pointAtDistance(
+        route: List<GeoPoint>,
+        segmentLengths: List<Double>,
+        targetDistance: Double
+    ): GeoPoint {
+        var traversed = 0.0
+        for (index in segmentLengths.indices) {
+            val segmentLength = segmentLengths[index]
+            if (targetDistance <= traversed + segmentLength || index == segmentLengths.lastIndex) {
+                val fraction = if (segmentLength == 0.0) 0.0 else
+                    ((targetDistance - traversed) / segmentLength).coerceIn(0.0, 1.0)
+                val start = route[index]
+                val end = route[index + 1]
+                return GeoPoint(
+                    latitude = start.latitude + (end.latitude - start.latitude) * fraction,
+                    longitude = start.longitude + (end.longitude - start.longitude) * fraction
+                )
+            }
+            traversed += segmentLength
+        }
+        return route.last()
+    }
+
+    private fun simplifyToLimit(
+        points: List<PixelPoint>,
+        maxPoints: Int,
+        pinnedIndices: Set<Int>,
+        baseTolerance: Double
+    ): List<PixelPoint> {
+        if (points.size <= 2) return points
+
+        val pinned = pinnedIndices.asSequence()
+            .filter { it in 1 until points.lastIndex }
+            .sorted()
+            .take(maxPoints - 2)
+            .toSet()
+        val initial = douglasPeucker(points, baseTolerance, pinned)
+        if (initial.size <= maxPoints) return initial
+
+        var maximumDeviation = 1.0
+        val start = points.first()
+        val end = points.last()
+        for (point in points.drop(1).dropLast(1)) {
+            maximumDeviation = max(
+                maximumDeviation,
+                distanceToSegment(point, start, end)
+            )
+        }
+
+        var low = baseTolerance
+        var high = max(maximumDeviation, baseTolerance)
+        repeat(24) {
+            val tolerance = (low + high) / 2.0
+            if (douglasPeucker(points, tolerance, pinned).size <= maxPoints) high = tolerance
+            else low = tolerance
+        }
+        val simplified = douglasPeucker(points, high, pinned)
+        if (simplified.size <= maxPoints) return simplified
+
+        val selected = (pinned + setOf(0, points.lastIndex)).toMutableSet()
+        val available = (1 until points.lastIndex).filterNot(selected::contains)
+        val slots = maxPoints - selected.size
+        if (slots > 0) {
+            for (slot in 0 until slots) {
+                val candidate = available[
+                    (((slot + 0.5) * available.size / slots).toInt())
+                        .coerceIn(0, available.lastIndex)
+                ]
+                selected += candidate
+            }
+        }
+        return selected.sorted().take(maxPoints).map(points::get)
+    }
+
+    private fun douglasPeucker(
+        points: List<PixelPoint>,
+        tolerance: Double,
+        pinnedIndices: Set<Int>
+    ): List<PixelPoint> {
+        if (points.size <= 2) return points
+        val keep = BooleanArray(points.size)
+        val anchors = (pinnedIndices + setOf(0, points.lastIndex))
+            .filter { it in points.indices }
+            .distinct()
+            .sorted()
+        anchors.forEach { keep[it] = true }
+
+        for (anchorIndex in 0 until anchors.lastIndex) {
+            val ranges = ArrayDeque<Pair<Int, Int>>()
+            ranges.addLast(anchors[anchorIndex] to anchors[anchorIndex + 1])
+            while (ranges.isNotEmpty()) {
+                val (firstIndex, lastIndex) = ranges.removeLast()
+                var greatestDistance = tolerance
+                var greatestIndex = -1
+                for (index in firstIndex + 1 until lastIndex) {
+                    val distance =
+                        distanceToSegment(points[index], points[firstIndex], points[lastIndex])
+                    if (distance > greatestDistance) {
+                        greatestDistance = distance
+                        greatestIndex = index
+                    }
+                }
+                if (greatestIndex >= 0) {
+                    keep[greatestIndex] = true
+                    ranges.addLast(firstIndex to greatestIndex)
+                    ranges.addLast(greatestIndex to lastIndex)
+                }
+            }
+        }
+        return points.filterIndexed { index, _ -> keep[index] }
+    }
+
+    private fun distanceToSegment(point: PixelPoint, start: PixelPoint, end: PixelPoint): Double {
+        val deltaX = (end.x - start.x).toDouble()
+        val deltaY = (end.y - start.y).toDouble()
+        val lengthSquared = deltaX * deltaX + deltaY * deltaY
+        if (lengthSquared == 0.0) return hypot((point.x - start.x).toDouble(), (point.y - start.y).toDouble())
+
+        val fraction = (
+            ((point.x - start.x) * deltaX + (point.y - start.y) * deltaY) / lengthSquared
+            ).coerceIn(0.0, 1.0)
+        val nearestX = start.x + deltaX * fraction
+        val nearestY = start.y + deltaY * fraction
+        return hypot(point.x - nearestX, point.y - nearestY)
+    }
+}

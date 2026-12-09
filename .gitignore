@@ -1,0 +1,39 @@
+# PlatformIO
+.pio/
+.platformio/
+
+# C/C++ build artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+*.elf
+*.bin
+*.hex
+*.map
+*.d
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.iml
+.externalNativeBuild/
+.cxx/
+
+# VS Code
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+*.swp
+*.swo
+*~

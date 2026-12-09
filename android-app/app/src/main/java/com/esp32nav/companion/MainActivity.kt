@@ -1,0 +1,1198 @@
+package com.esp32nav.companion
+
+import android.Manifest
+import android.app.Activity
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.location.Location
+import android.os.Build
+import android.os.Bundle
+import android.os.Looper
+import android.os.SystemClock
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.esp32nav.companion.ui.theme.NAV_PrototypeTheme
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import androidx.compose.animation.core.Animatable
+import org.json.JSONException
+import java.io.IOException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.suspendCancellableCoroutine
+
+internal data class ShareRequest(val id: Int, val text: String)
+
+class MainActivity : ComponentActivity() {
+    internal var shareRequest by mutableStateOf<ShareRequest?>(null)
+        private set
+    private var nextShareRequestId = 0
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        receiveShareIntent(intent)
+        setContent {
+            NAV_PrototypeTheme(dynamicColor = false) {
+                NavigationScreen()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receiveShareIntent(intent)
+    }
+
+    private fun receiveShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND ||
+            intent.type?.substringBefore(';') != "text/plain"
+        ) {
+            return
+        }
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?.takeIf(String::isNotBlank)
+            ?: return
+        shareRequest = ShareRequest(++nextShareRequestId, sharedText)
+    }
+}
+
+@Composable
+private fun NavigationScreen() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val routeRepository = remember { RouteRepository() }
+    val shareParser = remember { GoogleMapsShareParser(context) }
+    val placeNameResolver = remember { PlaceNameResolver(context) }
+    val bleClient = remember { BleNavClient.getInstance(context) }
+    val connectionState by bleClient.connectionState.collectAsState()
+    val bleError by bleClient.lastError.collectAsState()
+    val locationClient = remember { LocationServices.getFusedLocationProviderClient(context) }
+    val shareRequest = (context as? MainActivity)?.shareRequest
+
+    var route by remember { mutableStateOf(RouteRepository.FALLBACK_ROUTE) }
+    var availableRoutes by remember { mutableStateOf(listOf(RouteRepository.FALLBACK_ROUTE)) }
+    var routeLoaded by remember { mutableStateOf(false) }
+    var selectedRouteIndex by remember { mutableIntStateOf(0) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var liveGpsMode by remember { mutableStateOf(false) }
+    var liveSample by remember { mutableStateOf<SimulationSample?>(null) }
+    var locationMessage by remember { mutableStateOf("Simulator ready") }
+    var routeMessage by remember { mutableStateOf("") }
+    var servicePayload by remember { mutableStateOf<String?>(null) }
+    var currentPlaceName by remember {
+        mutableStateOf(RouteRepository.FALLBACK_PLACE_NAME)
+    }
+    var lastSentPlaceName by remember { mutableStateOf("") }
+    var liveLocationEligibleForGeocoding by remember { mutableStateOf(false) }
+    var permissionMessage by remember { mutableStateOf<String?>(null) }
+    var isFetchingRoute by remember { mutableStateOf(false) }
+    var isResolvingSharedRoute by remember { mutableStateOf(false) }
+    var sharedDestination by remember { mutableStateOf<SharedDestination?>(null) }
+    var sharedRouteAvailable by remember { mutableStateOf(false) }
+    var tripActive by remember { mutableStateOf(false) }
+    var isRerouting by remember { mutableStateOf(false) }
+    var retryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingPermissionAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingPermissionSet by remember { mutableStateOf(emptyList<String>()) }
+    var pendingBluetoothAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val routeMatcher = remember(route) { NavProjection.RouteProgressMatcher() }
+    val currentRoute by rememberUpdatedState(route)
+    val currentRouteMatcher by rememberUpdatedState(routeMatcher)
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val action = pendingPermissionAction
+        val requested = pendingPermissionSet
+        pendingPermissionAction = null
+        pendingPermissionSet = emptyList()
+        if (action != null && arePermissionsGranted(context, requested)) {
+            permissionMessage = null
+            action()
+        } else if (action != null) {
+            permissionMessage = "Permission denied. Enable the requested access to continue."
+            isResolvingSharedRoute = false
+        }
+    }
+
+    val bluetoothEnableLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val action = pendingBluetoothAction
+        pendingBluetoothAction = null
+        if (result.resultCode == Activity.RESULT_OK) {
+            action?.invoke()
+        } else {
+            permissionMessage = "Bluetooth must be enabled to connect to ESP32-Nav."
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingNotificationAction
+        pendingNotificationAction = null
+        if (!granted) {
+            permissionMessage =
+                "Notifications are disabled; navigation will continue without a visible notification."
+        }
+        action?.invoke()
+    }
+
+    fun withPermissions(permissions: List<String>, action: () -> Unit) {
+        val missing = permissions.filterNot { permissionGranted(context, it) }
+        if (missing.isEmpty()) {
+            permissionMessage = null
+            action()
+        } else {
+            pendingPermissionAction = action
+            pendingPermissionSet = permissions
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    fun withBluetoothEnabled(action: () -> Unit) {
+        if (bleClient.isBluetoothEnabled) {
+            action()
+        } else {
+            pendingBluetoothAction = action
+            bluetoothEnableLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        }
+    }
+
+    fun withNotificationPermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !permissionGranted(context, Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            pendingNotificationAction = action
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            action()
+        }
+    }
+
+    fun loadSharedRoute(destination: SharedDestination) {
+        scope.launch {
+            isResolvingSharedRoute = true
+            routeLoaded = false
+            retryAction = null
+            routeMessage = "Getting current location…"
+            try {
+                val location = try {
+                    getCurrentLocation(locationClient)
+                } catch (error: com.google.android.gms.common.api.ApiException) {
+                    routeMessage = "Failed getting current location: ${error.describeFailure()}"
+                    retryAction = { loadSharedRoute(destination) }
+                    return@launch
+                } catch (error: IOException) {
+                    routeMessage = "Failed getting current location: ${error.describeFailure()}"
+                    retryAction = { loadSharedRoute(destination) }
+                    return@launch
+                } catch (error: SecurityException) {
+                    routeMessage = "Failed getting current location: ${error.describeFailure()}"
+                    retryAction = { loadSharedRoute(destination) }
+                    return@launch
+                }
+                val start = GeoPoint(location.latitude, location.longitude)
+                routeMessage = "Fetching OSRM route…"
+                val result = try {
+                    routeRepository.fetchDrivingRoute(
+                        start = start,
+                        destination = GeoPoint(destination.lat, destination.lon),
+                        useFallbackOnError = false
+                    )
+                } catch (error: JSONException) {
+                    routeMessage = "OSRM route failed: invalid response (${error.describeFailure()})"
+                    retryAction = { loadSharedRoute(destination) }
+                    return@launch
+                } catch (error: IOException) {
+                    routeMessage = error.message?.takeIf {
+                        it.startsWith("OSRM route failed:")
+                    } ?: "OSRM route failed: ${error.describeFailure()}"
+                    retryAction = { loadSharedRoute(destination) }
+                    return@launch
+                }
+                availableRoutes = result.routes
+                selectedRouteIndex = 0
+                route = result.routes.firstOrNull() ?: result.route
+                routeMatcher.reset()
+                progress = 0f
+                liveSample = NavProjection.positionAtProgress(route.points, 0f)
+                    .let { SimulationSample(start, it.bearingDegrees) }
+                sharedDestination = destination
+                sharedRouteAvailable = true
+                routeLoaded = true
+                routeMessage = "Driving route loaded · ${formatRouteDistance(route.totalDistanceMeters)}"
+                retryAction = null
+            } finally {
+                isResolvingSharedRoute = false
+            }
+        }
+    }
+
+    fun resolveSharedRequest(request: ShareRequest) {
+        scope.launch {
+            isResolvingSharedRoute = true
+            retryAction = null
+            placeNameResolver.reset()
+            currentPlaceName = RouteRepository.FALLBACK_PLACE_NAME
+            sharedDestination = null
+            sharedRouteAvailable = false
+            routeLoaded = false
+            routeMessage = "Resolving destination…"
+            try {
+                val destination = shareParser.resolve(request.text)
+                sharedDestination = destination
+                withPermissions(locationPermissions()) {
+                    loadSharedRoute(destination)
+                }
+            } catch (error: DestinationResolutionException) {
+                isResolvingSharedRoute = false
+                routeMessage = error.message ?: "Failed resolving Maps destination."
+                retryAction = { resolveSharedRequest(request) }
+            } catch (error: IOException) {
+                isResolvingSharedRoute = false
+                routeMessage = "Failed resolving Maps destination: ${error.describeFailure()}"
+                retryAction = { resolveSharedRequest(request) }
+            } catch (error: SecurityException) {
+                isResolvingSharedRoute = false
+                routeMessage = "Location permission is required: ${error.describeFailure()}"
+                retryAction = { resolveSharedRequest(request) }
+            }
+        }
+    }
+
+    fun fetchTestRoute() {
+        scope.launch {
+            isFetchingRoute = true
+            placeNameResolver.reset()
+            currentPlaceName = RouteRepository.FALLBACK_PLACE_NAME
+            sharedDestination = null
+            sharedRouteAvailable = false
+            routeLoaded = false
+            retryAction = null
+            routeMessage = "Fetching OSRM driving route…"
+            try {
+                val result = routeRepository.fetchDrivingRoute(
+                    RouteRepository.SAMPLE_START,
+                    RouteRepository.SAMPLE_DESTINATION
+                )
+                availableRoutes = result.routes
+                selectedRouteIndex = 0
+                route = result.routes.firstOrNull() ?: result.route
+                progress = 0f
+                routeLoaded = true
+                if (result.usedFallback) {
+                    routeMessage = "${result.failureMessage ?: "OSRM route failed"}; using offline sample."
+                    retryAction = { fetchTestRoute() }
+                } else {
+                    routeMessage = "OSRM driving route loaded."
+                }
+            } catch (error: JSONException) {
+                routeMessage = "OSRM route failed: invalid response (${error.describeFailure()})"
+                retryAction = { fetchTestRoute() }
+            } catch (error: IOException) {
+                routeMessage = error.message?.takeIf {
+                    it.startsWith("OSRM route failed:")
+                } ?: "OSRM route failed: ${error.describeFailure()}"
+                retryAction = { fetchTestRoute() }
+            } finally {
+                isFetchingRoute = false
+            }
+        }
+    }
+
+    LaunchedEffect(shareRequest?.id) {
+        val request = shareRequest ?: return@LaunchedEffect
+        resolveSharedRequest(request)
+    }
+
+    DisposableEffect(context, tripActive, routeMatcher) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (!tripActive || intent?.action != NavForegroundService.ACTION_UPDATE) return
+
+                val latitude = intent.getDoubleExtra(
+                    NavForegroundService.EXTRA_LATITUDE,
+                    Double.NaN
+                )
+                val longitude = intent.getDoubleExtra(
+                    NavForegroundService.EXTRA_LONGITUDE,
+                    Double.NaN
+                )
+                if (latitude.isFinite() && longitude.isFinite()) {
+                    val bearing = intent.getFloatExtra(
+                        NavForegroundService.EXTRA_BEARING,
+                        0f
+                    )
+                    liveSample = SimulationSample(GeoPoint(latitude, longitude), bearing)
+                    locationMessage = intent.getStringExtra(
+                        NavForegroundService.EXTRA_LOCATION_MESSAGE
+                    ) ?: locationMessage
+                    intent.getStringExtra(NavForegroundService.EXTRA_PLACE_NAME)
+                        ?.takeIf(String::isNotBlank)
+                        ?.let { currentPlaceName = it }
+                }
+
+                intent.getStringExtra(NavForegroundService.EXTRA_PAYLOAD)
+                    ?.let { servicePayload = it }
+                intent.getStringExtra(NavForegroundService.EXTRA_STATUS)
+                    ?.let { routeMessage = it }
+
+                val updatedRoute = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getSerializableExtra(
+                        NavForegroundService.EXTRA_ROUTE,
+                        NavigationRoute::class.java
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    (intent.getSerializableExtra(NavForegroundService.EXTRA_ROUTE)
+                        as? NavigationRoute)
+                }
+                if (updatedRoute != null) {
+                    route = updatedRoute
+                    availableRoutes = listOf(updatedRoute)
+                    selectedRouteIndex = 0
+                    routeMatcher.reset()
+                    servicePayload = null
+                    sharedRouteAvailable = true
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(NavForegroundService.ACTION_UPDATE),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+
+    val locationCallback = remember(route, routeMatcher) {
+        object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                val location = result.lastLocation ?: return
+                val previous = liveSample
+                val locationPoint = GeoPoint(location.latitude, location.longitude)
+                val locationAgeNanos =
+                    SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
+                liveLocationEligibleForGeocoding =
+                    location.hasAccuracy() &&
+                        location.accuracy <= MAX_GEOCODE_ACCURACY_METERS &&
+                        location.elapsedRealtimeNanos > 0L &&
+                        locationAgeNanos in 0L..MAX_GEOCODE_LOCATION_AGE_NANOS
+                val routeMatch = routeMatcher.match(locationPoint, route)
+                val bearing = if (
+                    location.hasBearing() && location.hasSpeed() && location.speed >= 2.0f
+                ) {
+                    location.bearing
+                } else {
+                    routeMatch?.segmentBearingDegrees ?: previous?.bearingDegrees ?: 0f
+                }
+                liveSample = SimulationSample(
+                    locationPoint,
+                    bearing
+                )
+                locationMessage = "GPS: %.5f, %.5f · %.0f°".format(
+                    location.latitude,
+                    location.longitude,
+                    bearing
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(tripActive, liveGpsMode, sharedDestination) {
+            val destination = sharedDestination ?: return@LaunchedEffect
+            if (tripActive || !liveGpsMode) return@LaunchedEffect
+            var offRouteSinceMillis = 0L
+            var lastRerouteAtMillis = 0L
+
+            snapshotFlow { liveSample }
+                .filterNotNull()
+                .collect { sample ->
+                    val match = currentRouteMatcher.match(sample.location, currentRoute)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (match == null || match.perpendicularDistanceMeters <= OFF_ROUTE_DISTANCE_METERS) {
+                        offRouteSinceMillis = 0L
+                        return@collect
+                    }
+                    if (offRouteSinceMillis == 0L) offRouteSinceMillis = now
+                    val offRouteLongEnough =
+                        now - offRouteSinceMillis >= OFF_ROUTE_DURATION_MILLIS
+                    val cooldownComplete =
+                        lastRerouteAtMillis == 0L || now - lastRerouteAtMillis >= REROUTE_COOLDOWN_MILLIS
+                    if (!offRouteLongEnough || !cooldownComplete || isRerouting) return@collect
+
+                    lastRerouteAtMillis = now
+                    isRerouting = true
+                    isResolvingSharedRoute = true
+                    routeMessage = "Rerouting..."
+                    retryAction = null
+                    try {
+                        val result = routeRepository.fetchDrivingRoute(
+                            start = sample.location,
+                            destination = GeoPoint(destination.lat, destination.lon),
+                            useFallbackOnError = false
+                        )
+                        routeMatcher.reset()
+                        availableRoutes = result.routes
+                        selectedRouteIndex = 0
+                        route = result.routes.firstOrNull() ?: result.route
+                        routeMessage = "Reroute complete · ${formatRouteDistance(route.totalDistanceMeters)}"
+                        offRouteSinceMillis = 0L
+                    } catch (error: IOException) {
+                        routeMessage = error.message?.takeIf {
+                            it.startsWith("OSRM route failed:")
+                        } ?: "OSRM reroute failed: ${error.describeFailure()}"
+                        retryAction = { loadSharedRoute(destination) }
+                    } catch (error: JSONException) {
+                        routeMessage = "OSRM reroute failed: invalid response (${error.describeFailure()})"
+                        retryAction = { loadSharedRoute(destination) }
+                    } finally {
+                        isResolvingSharedRoute = false
+                        isRerouting = false
+                    }
+                }
+    }
+
+    DisposableEffect(liveGpsMode, tripActive, locationClient, locationCallback) {
+        if (liveGpsMode && !tripActive) {
+            try {
+                locationClient.requestLocationUpdates(
+                    LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_000L)
+                        .setMinUpdateIntervalMillis(500L)
+                        .build(),
+                    locationCallback,
+                    Looper.getMainLooper()
+                ).addOnFailureListener { error ->
+                    locationMessage = "GPS update failed: ${error.message ?: "unknown error"}"
+                }
+                locationMessage = "Waiting for GPS fix…"
+            } catch (error: SecurityException) {
+                locationMessage = "Location permission is required: ${error.message}"
+            }
+        }
+        onDispose {
+            locationClient.removeLocationUpdates(locationCallback)
+        }
+    }
+
+    val simulationSample = remember(route, progress) {
+        NavProjection.positionAtProgress(route.points, progress)
+    }
+    val activeSample = if (liveGpsMode) liveSample ?: simulationSample else simulationSample
+    LaunchedEffect(placeNameResolver) {
+        while (true) {
+            val location = if (liveGpsMode) {
+                liveSample?.location ?: simulationSample.location
+            } else {
+                simulationSample.location
+            }
+            if (!tripActive && routeLoaded &&
+                (!liveGpsMode || liveLocationEligibleForGeocoding)
+            ) {
+                val resolvedName = placeNameResolver.resolveIfNeeded(location)
+                if (!resolvedName.isNullOrBlank()) currentPlaceName = resolvedName
+            }
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
+    val destinationPoint = route.points.lastOrNull()
+    val arrived = if (liveGpsMode) {
+        destinationPoint?.let {
+            NavProjection.distanceMetersBetween(activeSample.location, it) <= ARRIVAL_RADIUS_METERS
+        } == true
+    } else {
+        progress >= SIMULATION_ARRIVAL_PROGRESS
+    }
+    val arrivalLabel = if (arrived) {
+        sharedDestination?.name?.takeIf(String::isNotBlank) ?: "Destination"
+    } else {
+        null
+    }
+    val packetLabel = arrivalLabel ?: currentPlaceName.takeIf {
+        it.isNotBlank() && it != lastSentPlaceName
+    }.orEmpty()
+    val smoothedBearing = remember {
+        Animatable(simulationSample.bearingDegrees)
+    }
+    LaunchedEffect(activeSample.bearingDegrees, liveGpsMode) {
+        val target = NavProjection.normalizeBearing(activeSample.bearingDegrees)
+        val alpha = if (liveGpsMode) 0.18f else 0.28f
+        while (true) {
+            val current = smoothedBearing.value
+            val delta = NavProjection.shortestAngleDelta(current, target)
+            if (abs(delta) < 0.25f) {
+                smoothedBearing.snapTo(target)
+                break
+            }
+            smoothedBearing.snapTo(
+                NavProjection.normalizeBearing(current + delta * alpha)
+            )
+            withFrameNanos { }
+        }
+    }
+    val renderedBearing = smoothedBearing.value
+    val routeSmoother = remember(route) {
+        NavProjection.RoutePayloadSmoother()
+    }
+    val computedPayload = remember(
+        activeSample.location,
+        renderedBearing,
+        route,
+        routeSmoother,
+        routeMatcher,
+        currentPlaceName,
+        lastSentPlaceName,
+        arrivalLabel
+    ) {
+        routeSmoother.buildPayload(
+            activeSample.location,
+            renderedBearing,
+            route,
+            routeMatcher,
+            label = packetLabel,
+            arrivalLabel = arrivalLabel
+        )
+    }
+    val payload = if (tripActive) servicePayload ?: computedPayload else computedPayload
+    val zoomMeters = routeSmoother.currentLookaheadMeters
+        ?: NavProjection.desiredLookaheadRadiusMeters(
+            activeSample.location,
+            route,
+            routeMatcher
+        )
+    val nextTurnMeters =
+        NavProjection.distanceToNextTurnMeters(activeSample.location, route, routeMatcher)
+    val latestPayload = rememberUpdatedState(payload)
+    val latestRouteLoaded = rememberUpdatedState(routeLoaded && !tripActive)
+
+    LaunchedEffect(connectionState) {
+        if (connectionState == BleConnectionState.Connected) {
+            lastSentPlaceName = ""
+            snapshotFlow {
+                latestPayload.value.takeIf { latestRouteLoaded.value }
+            }
+                .filterNotNull()
+                .distinctUntilChanged()
+                .collect { packet ->
+                    try {
+                        if (bleClient.sendPayload(packet)) {
+                            val label = packet.substringAfterLast('|', "")
+                            if (packet.startsWith("F|")) {
+                                lastSentPlaceName = ""
+                            } else if (label.isNotEmpty()) {
+                                lastSentPlaceName = label
+                            }
+                        }
+                    } catch (error: IllegalArgumentException) {
+                        routeMessage = error.message ?: "Could not send the route payload."
+                    }
+            }
+        }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = Color(0xFF090B10)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "ESP32 NAV",
+                color = Color.White,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Heading-up BLE route preview",
+                color = Color(0xFF9AA4B2),
+                style = MaterialTheme.typography.bodySmall
+            )
+            Spacer(Modifier.height(14.dp))
+
+            if (routeLoaded) {
+                VirtualWatchCanvas(payload = payload)
+            } else {
+                ReadyToRideCard()
+            }
+
+            if (routeMessage.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .background(Color(0xFF141922))
+                        .padding(start = 10.dp, top = 5.dp, end = 5.dp, bottom = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = routeMessage,
+                        modifier = Modifier.weight(1f),
+                        color = if (retryAction != null) Color(0xFFFFB4AB) else Color(0xFFB5C0CD),
+                        fontSize = 12.sp
+                    )
+                    retryAction?.let { retry ->
+                        TextButton(
+                            onClick = retry,
+                            enabled = !isResolvingSharedRoute && !isFetchingRoute
+                        ) {
+                            Text("Retry")
+                        }
+                    }
+                }
+            }
+
+            if (isResolvingSharedRoute) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.height(20.dp),
+                        color = Color(0xFF00D9FF),
+                        strokeWidth = 2.dp
+                    )
+                    Text(
+                        text = "Resolving destination…",
+                        modifier = Modifier.padding(start = 9.dp),
+                        color = Color.White,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+            sharedDestination?.let { destination ->
+                if (sharedRouteAvailable || isResolvingSharedRoute) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = destination.name,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                        if (sharedRouteAvailable) {
+                            Text(
+                                text = formatRouteDistance(route.totalDistanceMeters),
+                                modifier = Modifier.padding(top = 2.dp),
+                                color = Color(0xFF9AA4B2),
+                                fontSize = 12.sp
+                            )
+                            if (availableRoutes.size > 1) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp)
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    availableRoutes.forEachIndexed { index, option ->
+                                        FilterChip(
+                                            selected = index == selectedRouteIndex,
+                                            onClick = {
+                                                selectedRouteIndex = index
+                                                route = option
+                                                routeMatcher.reset()
+                                                progress = 0f
+                                            },
+                                            label = {
+                                                Text(
+                                                    "Route ${index + 1} • " +
+                                                        formatRouteDistance(option.totalDistanceMeters)
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            if (tripActive) {
+                                Button(
+                                    onClick = {
+                                        tripActive = false
+                                        liveGpsMode = false
+                                        liveSample = null
+                                        liveLocationEligibleForGeocoding = false
+                                        locationMessage = "Simulator ready"
+                                        servicePayload = null
+                                        lastSentPlaceName = ""
+                                        routeLoaded = false
+                                        sharedRouteAvailable = false
+                                        sharedDestination = null
+                                        route = RouteRepository.FALLBACK_ROUTE
+                                        availableRoutes = listOf(RouteRepository.FALLBACK_ROUTE)
+                                        selectedRouteIndex = 0
+                                        progress = 0f
+                                        routeMessage = ""
+                                        retryAction = null
+                                        context.stopService(
+                                            Intent(context, NavForegroundService::class.java)
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFFB3261E)
+                                    )
+                                ) {
+                                    Text("End Trip")
+                                }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        withPermissions(tripPermissions()) {
+                                            withBluetoothEnabled {
+                                                withNotificationPermission {
+                                                    scope.launch {
+                                                        val destination =
+                                                            sharedDestination ?: return@launch
+                                                        placeNameResolver.reset()
+                                                        currentPlaceName =
+                                                            RouteRepository.FALLBACK_PLACE_NAME
+                                                        lastSentPlaceName = ""
+                                                        servicePayload = null
+                                                        liveLocationEligibleForGeocoding = false
+                                                        tripActive = true
+                                                        liveGpsMode = true
+                                                        locationMessage = "Waiting for GPS fix…"
+                                                        if (connectionState ==
+                                                            BleConnectionState.Disconnected
+                                                        ) {
+                                                            bleClient.connect()
+                                                        }
+                                                        val serviceIntent = Intent(
+                                                            context,
+                                                            NavForegroundService::class.java
+                                                        ).apply {
+                                                            action =
+                                                                NavForegroundService.ACTION_START_TRIP
+                                                            putExtra(
+                                                                NavForegroundService.EXTRA_ROUTE,
+                                                                route as java.io.Serializable
+                                                            )
+                                                            putExtra(
+                                                                NavForegroundService.EXTRA_DESTINATION_LATITUDE,
+                                                                destination.lat
+                                                            )
+                                                            putExtra(
+                                                                NavForegroundService.EXTRA_DESTINATION_LONGITUDE,
+                                                                destination.lon
+                                                            )
+                                                            putExtra(
+                                                                NavForegroundService.EXTRA_DESTINATION_NAME,
+                                                                destination.name
+                                                            )
+                                                        }
+                                                        ContextCompat.startForegroundService(
+                                                            context,
+                                                            serviceIntent
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 7.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF168A54)
+                                    )
+                                ) {
+                                    Text("Start Trip")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (routeLoaded) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "RAW BLE PAYLOAD",
+                    modifier = Modifier.fillMaxWidth(),
+                    color = Color(0xFF8F9BAA),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = payload,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 5.dp)
+                        .background(Color(0xFF141922))
+                        .padding(10.dp),
+                    color = Color(0xFFBDEFF4),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "${payload.toByteArray(Charsets.UTF_8).size} bytes",
+                        color = Color(0xFF9AA4B2),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp
+                    )
+                    Text(
+                        text = "Zoom: ${zoomMeters.roundToInt()}m | Next turn: " +
+                            (nextTurnMeters?.roundToInt()?.let { "${it}m" } ?: "--"),
+                        color = Color(0xFF9AA4B2),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = { fetchTestRoute() },
+                enabled = !isFetchingRoute && !tripActive,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (isFetchingRoute) "Fetching Route…" else "Fetch Test Route")
+            }
+            if (routeLoaded) {
+                Text(
+                    text = "From %.4f, %.4f → %.4f, %.4f".format(
+                        RouteRepository.SAMPLE_START.latitude,
+                        RouteRepository.SAMPLE_START.longitude,
+                        RouteRepository.SAMPLE_DESTINATION.latitude,
+                        RouteRepository.SAMPLE_DESTINATION.longitude
+                    ),
+                    modifier = Modifier.padding(top = 5.dp),
+                    color = Color(0xFF9AA4B2),
+                    fontSize = 10.sp
+                )
+
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "Simulation Progress · ${(progress * 100).toInt()}%",
+                    modifier = Modifier.fillMaxWidth(),
+                    color = Color.White,
+                    fontSize = 13.sp
+                )
+                Slider(
+                    value = progress,
+                    onValueChange = { progress = it },
+                    valueRange = 0f..1f,
+                    enabled = !liveGpsMode,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = if (liveGpsMode) locationMessage else "Virtual GPS · $locationMessage",
+                    modifier = Modifier.fillMaxWidth(),
+                    color = Color(0xFF9AA4B2),
+                    fontSize = 11.sp
+                )
+                Spacer(Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (liveGpsMode) {
+                                liveGpsMode = false
+                                liveSample = null
+                                liveLocationEligibleForGeocoding = false
+                                locationMessage = "Simulator ready"
+                            } else {
+                                withPermissions(locationPermissions()) {
+                                    liveLocationEligibleForGeocoding = false
+                                    liveGpsMode = true
+                                }
+                            }
+                        },
+                        enabled = !tripActive,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (liveGpsMode) "Use Simulator" else "Live GPS Mode")
+                    }
+                }
+            }
+
+            Button(
+                onClick = {
+                    withPermissions(bluetoothPermissions()) {
+                        if (connectionState == BleConnectionState.Connected ||
+                            connectionState == BleConnectionState.Connecting ||
+                            connectionState == BleConnectionState.Scanning
+                        ) {
+                            bleClient.disconnect()
+                        } else {
+                            withBluetoothEnabled { bleClient.connect() }
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    when (connectionState) {
+                        BleConnectionState.Disconnected -> "Connect"
+                        BleConnectionState.Scanning -> "Cancel Scan"
+                        BleConnectionState.Connecting -> "Disconnect"
+                        BleConnectionState.Connected -> "Disconnect"
+                    }
+                )
+            }
+            Text(
+                text = when (connectionState) {
+                    BleConnectionState.Disconnected -> "Bluetooth · Disconnected"
+                    BleConnectionState.Scanning -> "Bluetooth · Scanning for ESP32-Nav…"
+                    BleConnectionState.Connecting -> "Bluetooth · Connecting…"
+                    BleConnectionState.Connected -> "Bluetooth · Connected to ESP32-Nav"
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                color = if (connectionState == BleConnectionState.Connected) {
+                    Color(0xFF00D9FF)
+                } else {
+                    Color(0xFF9AA4B2)
+                },
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(Modifier.height(8.dp))
+
+            listOfNotNull(permissionMessage, bleError.takeIf { routeLoaded })
+                .forEach { message ->
+                    Text(
+                        text = message,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 5.dp),
+                        color = Color(0xFFFFB4AB),
+                        fontSize = 11.sp
+                    )
+                }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun ReadyToRideCard() {
+    Surface(
+        modifier = Modifier.size(240.dp),
+        shape = CircleShape,
+        color = Color(0xFF0D1720),
+        border = BorderStroke(1.dp, Color(0xFF16485B))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Canvas(Modifier.size(72.dp)) {
+                drawCircle(Color(0xFF102A35), radius = 35f)
+                drawLine(
+                    color = Color(0xFF00D9FF),
+                    start = Offset(17f, 50f),
+                    end = Offset(34f, 36f),
+                    strokeWidth = 5f,
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = Color(0xFF00D9FF),
+                    start = Offset(34f, 36f),
+                    end = Offset(51f, 43f),
+                    strokeWidth = 5f,
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = Color(0xFF00D9FF),
+                    start = Offset(51f, 43f),
+                    end = Offset(57f, 22f),
+                    strokeWidth = 5f,
+                    cap = StrokeCap.Round
+                )
+                drawCircle(Color(0xFF00E676), radius = 5f, center = Offset(17f, 50f))
+                drawCircle(Color.White, radius = 5f, center = Offset(57f, 22f))
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "Ready to Ride",
+                color = Color.White,
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "Share a destination or fetch a test route to get started.",
+                modifier = Modifier.padding(top = 6.dp),
+                color = Color(0xFF9AA4B2),
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+                lineHeight = 17.sp
+            )
+        }
+    }
+}
+
+private fun locationPermissions(): List<String> =
+    listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+
+private fun tripPermissions(): List<String> =
+    (locationPermissions() + bluetoothPermissions()).distinct()
+
+private fun bluetoothPermissions(): List<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        listOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT
+        )
+    } else {
+        locationPermissions()
+    }
+
+private fun permissionGranted(context: Context, permission: String): Boolean {
+    return ContextCompat.checkSelfPermission(context, permission) ==
+        PackageManager.PERMISSION_GRANTED
+}
+
+private fun arePermissionsGranted(context: Context, permissions: List<String>): Boolean =
+    permissions.all { permissionGranted(context, it) }
+
+private suspend fun getCurrentLocation(
+    locationClient: com.google.android.gms.location.FusedLocationProviderClient
+): Location = suspendCancellableCoroutine { continuation ->
+    val cancellationToken = CancellationTokenSource()
+    continuation.invokeOnCancellation { cancellationToken.cancel() }
+    try {
+        locationClient.getCurrentLocation(
+            Priority.PRIORITY_HIGH_ACCURACY,
+            cancellationToken.token
+        ).addOnSuccessListener { location ->
+            if (continuation.isActive) {
+                if (location != null) {
+                    continuation.resume(location)
+                } else {
+                    continuation.resumeWithException(
+                        IOException("No current GPS location is available.")
+                    )
+                }
+            }
+        }.addOnFailureListener { error ->
+            if (continuation.isActive) {
+                continuation.resumeWithException(error)
+            }
+        }
+    } catch (error: SecurityException) {
+        if (continuation.isActive) {
+            continuation.resumeWithException(error)
+        }
+    }
+}
+
+private fun formatRouteDistance(distanceMeters: Double): String =
+    if (distanceMeters < 1_000.0) {
+        "${distanceMeters.toInt()} m"
+    } else {
+        "%.1f km".format(distanceMeters / 1_000.0)
+    }
+
+private const val OFF_ROUTE_DISTANCE_METERS = 45.0
+private const val OFF_ROUTE_DURATION_MILLIS = 3_000L
+private const val REROUTE_COOLDOWN_MILLIS = 10_000L
+private const val ARRIVAL_RADIUS_METERS = 25.0
+private const val SIMULATION_ARRIVAL_PROGRESS = 0.99f
+private const val MAX_GEOCODE_ACCURACY_METERS = 60f
+private const val MAX_GEOCODE_LOCATION_AGE_NANOS = 15_000_000_000L
+
+private fun Throwable.describeFailure(): String {
+    val type = javaClass.simpleName.ifBlank { "UnknownError" }
+    val detail = message?.trim().orEmpty()
+    return if (detail.isBlank()) type else "$type: $detail"
+}
