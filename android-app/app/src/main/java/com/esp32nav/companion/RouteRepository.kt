@@ -24,11 +24,18 @@ data class RouteStep(
     val exit: Int = 1
 ) : java.io.Serializable
 
+data class RouteSideRoad(
+    val latitude: Double,
+    val longitude: Double,
+    val compassBearing: Float
+) : java.io.Serializable
+
 data class NavigationRoute(
     val points: List<GeoPoint>,
     val steps: List<RouteStep>,
     val totalDistanceMeters: Double = 0.0,
-    val durationSeconds: Double = 0.0
+    val durationSeconds: Double = 0.0,
+    val sideRoads: List<RouteSideRoad> = emptyList()
 ) : java.io.Serializable
 
 data class RouteFetchResult(
@@ -155,11 +162,13 @@ class RouteRepository(
         }
 
         val steps = mutableListOf<RouteStep>()
+        val sideRoads = mutableListOf<RouteSideRoad>()
         val legs = route.getJSONArray("legs")
         for (legIndex in 0 until legs.length()) {
             val legSteps = legs.getJSONObject(legIndex).getJSONArray("steps")
             for (stepIndex in 0 until legSteps.length()) {
                 val step = legSteps.getJSONObject(stepIndex)
+                collectSideRoads(step, sideRoads)
                 val maneuver = step.getJSONObject("maneuver")
                 val location = maneuver.getJSONArray("location")
                 val maneuverLocation = GeoPoint(
@@ -187,8 +196,41 @@ class RouteRepository(
             points = points,
             steps = steps,
             totalDistanceMeters = route.optDouble("distance", 0.0),
-            durationSeconds = route.optDouble("duration", 0.0)
+            durationSeconds = route.optDouble("duration", 0.0),
+            sideRoads = sideRoads
         )
+    }
+
+    private fun collectSideRoads(step: JSONObject, sideRoads: MutableList<RouteSideRoad>) {
+        val intersections = step.optJSONArray("intersections") ?: return
+        for (intersectionIndex in 0 until intersections.length()) {
+            val intersection = intersections.optJSONObject(intersectionIndex) ?: continue
+            val location = intersection.optJSONArray("location") ?: continue
+            if (location.length() < 2) continue
+            val longitude = location.optDouble(0, Double.NaN)
+            val latitude = location.optDouble(1, Double.NaN)
+            if (!latitude.isFinite() || !longitude.isFinite()) continue
+
+            val bearings = intersection.optJSONArray("bearings") ?: continue
+            val entries = intersection.optJSONArray("entry") ?: continue
+            val incomingIndex = intersection.optInt("in", -1)
+            val outgoingIndex = intersection.optInt("out", -1)
+            for (bearingIndex in 0 until bearings.length()) {
+                if (bearingIndex == incomingIndex || bearingIndex == outgoingIndex ||
+                    bearingIndex >= entries.length()
+                ) {
+                    continue
+                }
+                val bearing = bearings.optInt(bearingIndex, -1)
+                val entryValue = entries.opt(bearingIndex)
+                if (bearing !in 0..359 || entryValue !is Boolean) continue
+                sideRoads += RouteSideRoad(
+                    latitude = latitude,
+                    longitude = longitude,
+                    compassBearing = bearing.toFloat()
+                )
+            }
+        }
     }
 
     private fun shouldIgnoreManeuver(

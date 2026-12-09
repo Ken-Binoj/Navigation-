@@ -73,6 +73,32 @@ class NavProjectionTest {
     }
 
     @Test
+    fun projectsSideRoadStubsAndDecluttersOnlyNearbySimilarAngles() {
+        val north = northPoint(100.0)
+        val route = NavigationRoute(
+            points = listOf(northPoint(0.0), northPoint(500.0)),
+            steps = emptyList(),
+            sideRoads = listOf(
+                RouteSideRoad(north.latitude, north.longitude, 90f),
+                RouteSideRoad(north.latitude, north.longitude, 90f),
+                RouteSideRoad(north.latitude, north.longitude, 180f)
+            )
+        )
+
+        val stubs = NavProjection.projectSideRoadStubs(
+            northPoint(0.0),
+            0f,
+            route
+        )
+        val payload = NavProjection.buildPayload(northPoint(0.0), 0f, route)
+
+        assertEquals(2, stubs.size)
+        assertEquals(listOf(90, 180), stubs.map(ScreenSideRoadStub::angle))
+        assertTrue(stubs.all { it.x in 20..220 && it.y in 75..215 })
+        assertEquals(2, payload.split('|', limit = 5)[4].split(';').size)
+    }
+
+    @Test
     fun packetStaysWithinPointAndByteLimits() {
         val routePoints = (0..60).map { index ->
             GeoPoint(
@@ -82,10 +108,10 @@ class NavProjectionTest {
         }
         val route = NavigationRoute(routePoints, emptyList())
         val payload = NavProjection.buildPayload(routePoints.first(), 0f, route)
-        val fields = payload.split('|', limit = 4)
+        val fields = payload.split('|', limit = 5)
 
-        assertTrue(payload.toByteArray(Charsets.UTF_8).size < 200)
-        assertEquals(4, fields.size)
+        assertTrue(payload.toByteArray(Charsets.UTF_8).size <= 320)
+        assertEquals(5, fields.size)
         assertTrue(
             fields[0] in listOf(
                 "S", "L", "R", "U", "F", "O1", "O2", "O3", "O4", "O5", "O6"
@@ -217,8 +243,8 @@ class NavProjectionTest {
         val payload = NavProjection.buildPayload(points.first(), 0f, route)
 
         assertTrue(payload.startsWith("O6|"))
-        assertTrue(payload.toByteArray(Charsets.UTF_8).size < 200)
-        assertTrue(payload.split('|', limit = 4)[2].split(';').size <= 20)
+        assertTrue(payload.toByteArray(Charsets.UTF_8).size <= 320)
+        assertTrue(payload.split('|', limit = 5)[2].split(';').size <= 20)
     }
 
     @Test
@@ -231,10 +257,10 @@ class NavProjectionTest {
             route,
             label = "Near|Old;Town"
         )
-        val fields = payload.split('|', limit = 4)
+        val fields = payload.split('|', limit = 5)
 
         assertEquals("NearOldTown", fields[3])
-        assertTrue(payload.toByteArray(Charsets.UTF_8).size < 200)
+        assertTrue(payload.toByteArray(Charsets.UTF_8).size <= 320)
         assertEquals(
             24,
             NavProjection.sanitizeLabel("abcdefghijklmnopqrstuvwxy").length
@@ -254,14 +280,24 @@ class NavProjectionTest {
             arrivalLabel = "Kochi Airport"
         )
 
-        assertEquals("F|0 m||Kochi Airport", payload)
-        assertTrue(payload.toByteArray(Charsets.UTF_8).size < 200)
+        assertEquals("F|0 m||Kochi Airport|", payload)
+        assertTrue(payload.toByteArray(Charsets.UTF_8).size <= 320)
     }
 
     @Test
     fun unicodeLabelsAreTrimmedWithoutBreakingThePacketByteLimit() {
         val points = (0..60).map { eastPoint(it * 8.0) }
-        val route = NavigationRoute(points, emptyList())
+        val route = NavigationRoute(
+            points,
+            emptyList(),
+            sideRoads = (0..5).map { angle ->
+                RouteSideRoad(
+                    points.first().latitude,
+                    points.first().longitude,
+                    angle * 60f
+                )
+            }
+        )
         val payload = NavProjection.buildPayload(
             points.first(),
             0f,
@@ -269,8 +305,9 @@ class NavProjectionTest {
             label = "🏁".repeat(24)
         )
 
-        assertTrue(payload.toByteArray(Charsets.UTF_8).size < 200)
-        assertEquals(4, payload.split('|', limit = 4).size)
+        assertTrue(payload.toByteArray(Charsets.UTF_8).size <= 320)
+        assertEquals(5, payload.split('|', limit = 5).size)
+        assertTrue(payload.split('|', limit = 5)[4].split(';').size <= 6)
     }
 
     @Test

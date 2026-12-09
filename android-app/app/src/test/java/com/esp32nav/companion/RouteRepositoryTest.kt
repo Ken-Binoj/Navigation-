@@ -36,6 +36,24 @@ class RouteRepositoryTest {
     }
 
     @Test
+    fun parsesSideRoadBearingsFromOsrmIntersections() = runBlocking {
+        val repository = RouteRepository(
+            httpClient = respondingClient(
+                statusCodes = listOf(200),
+                requestedHosts = mutableListOf(),
+                responseBodies = listOf(SIDE_ROADS_JSON)
+            )
+        )
+
+        val route = repository.fetchDrivingRoute(START, DESTINATION).route
+
+        assertEquals(
+            listOf(RouteSideRoad(40.0, -73.0, 200f)),
+            route.sideRoads
+        )
+    }
+
+    @Test
     fun usesOfflineRouteAndReportsBothFailuresWhenBothOsrmServersFail() = runBlocking {
         val requestedHosts = mutableListOf<String>()
         val repository = RouteRepository(
@@ -100,5 +118,7 @@ class RouteRepositoryTest {
         private val DESTINATION = GeoPoint(40.001, -72.999)
         private const val ALTERNATIVE_ROUTES_JSON =
             """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.9995,40.0005],[-72.999,40.001]]},"legs":[{"steps":[{"maneuver":{"type":"depart","modifier":"straight","location":[-73,40]},"distance":0},{"maneuver":{"type":"continue","modifier":"straight","location":[-72.9998,40.0002]},"distance":20},{"maneuver":{"type":"continue","modifier":"uturn","location":[-72.9997,40.0003]},"distance":10},{"maneuver":{"type":"turn","modifier":"slight left","bearing_before":0,"bearing_after":20,"location":[-72.9996,40.0004]},"distance":10},{"maneuver":{"type":"turn","modifier":"slight right","bearing_before":0,"bearing_after":40,"location":[-72.9995,40.0005]},"distance":20},{"maneuver":{"type":"arrive","location":[-72.999,40.001]},"distance":40}]}]},{"distance":180,"duration":70,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"steps":[]}]}]}"""
+        private const val SIDE_ROADS_JSON =
+            """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"steps":[{"maneuver":{"type":"depart","location":[-73,40]},"distance":0,"intersections":[{"location":[-73,40],"bearings":[10,100,200],"entry":[true,true,true],"in":0,"out":1}]}]}]}]}"""
     }
 }

@@ -18,6 +18,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -37,7 +38,8 @@ private data class PreviewPayload(
     val arrow: String,
     val distance: String,
     val points: List<PixelPoint>,
-    val label: String
+    val label: String,
+    val sideRoadStubs: List<ScreenSideRoadStub>
 )
 
 @androidx.compose.runtime.Composable
@@ -89,6 +91,7 @@ fun VirtualWatchCanvas(
                     drawArrivalView(parsed.label)
                 } else {
                     clipRect(top = 68f) {
+                        parsed.sideRoadStubs.forEach { stub -> drawSideRoadStub(stub) }
                         if (parsed.points.size > 1) {
                             val routePath = smoothRoutePath(parsed.points)
                             drawPath(
@@ -144,9 +147,9 @@ fun VirtualWatchCanvas(
 }
 
 private fun parsePreviewPayload(payload: String): PreviewPayload? {
-    if (payload.toByteArray(Charsets.UTF_8).size >= 200) return null
-    val parts = payload.split('|', limit = 4)
-    if (parts.size !in 3..4 || parts[0].isBlank() || parts[1].isBlank()) return null
+    if (payload.toByteArray(Charsets.UTF_8).size > 320) return null
+    val parts = payload.split('|', limit = 5)
+    if (parts.size !in 3..5 || parts[0].isBlank() || parts[1].isBlank()) return null
     val arrow = parts[0]
     if (arrow !in setOf("S", "L", "R", "U", "F") &&
         !ROUNDABOUT_CODE.matches(arrow)
@@ -172,11 +175,45 @@ private fun parsePreviewPayload(payload: String): PreviewPayload? {
     ) {
         return null
     }
+    val sideRoadStubs = parts.getOrElse(4) { "" }
+        .takeIf(String::isNotEmpty)
+        ?.split(';')
+        ?.map { encodedStub ->
+            val values = encodedStub.split(',')
+            if (values.size != 3) return null
+            val x = values[0].toIntOrNull() ?: return null
+            val y = values[1].toIntOrNull() ?: return null
+            val angle = values[2].toIntOrNull() ?: return null
+            if (x !in 0..240 || y !in 0..240 || angle !in 0..359) return null
+            ScreenSideRoadStub(x, y, angle, 0.0)
+        }.orEmpty()
+    if (sideRoadStubs.size > 6) return null
     return PreviewPayload(
         arrow,
         parts[1],
         points,
-        NavProjection.sanitizeLabel(parts.getOrElse(3) { "" })
+        NavProjection.sanitizeLabel(parts.getOrElse(3) { "" }),
+        sideRoadStubs
+    )
+}
+
+private fun DrawScope.drawSideRoadStub(stub: ScreenSideRoadStub) {
+    val radians = Math.toRadians(stub.angle.toDouble())
+    val start = Offset(stub.x.toFloat(), stub.y.toFloat())
+    val end = Offset(
+        stub.x + kotlin.math.sin(radians).toFloat() * 34f,
+        stub.y - kotlin.math.cos(radians).toFloat() * 34f
+    )
+    drawLine(
+        brush = Brush.linearGradient(
+            colors = listOf(Color(0xFF6E737D), Color.Transparent),
+            start = start,
+            end = end
+        ),
+        start = start,
+        end = end,
+        strokeWidth = 5f,
+        cap = StrokeCap.Butt
     )
 }
 

@@ -317,24 +317,35 @@ class BleNavClient private constructor(context: Context) {
         if (previous == null) return latest
         val previousText = previous.toString(Charsets.UTF_8)
         val latestText = latest.toString(Charsets.UTF_8)
-        val previousParts = previousText.split('|', limit = 4)
-        val latestParts = latestText.split('|', limit = 4)
-        if (latestParts.size == 4 && latestParts[0] != "F" &&
-            latestParts[3].isEmpty() && previousParts.size == 4 &&
+        val previousParts = previousText.split('|', limit = 5)
+        val latestParts = latestText.split('|', limit = 5)
+        if (latestParts.size >= 4 && latestParts[0] != "F" &&
+            latestParts[3].isEmpty() && previousParts.size >= 4 &&
             previousParts[3].isNotEmpty()
         ) {
             var points = latestParts[2].split(';').filter(String::isNotEmpty)
             val label = previousParts[3]
-            var merged = "${latestParts[0]}|${latestParts[1]}|" +
-                "${points.joinToString(";")}|$label"
+            var stubs = latestParts.getOrElse(4) { "" }
+                .split(';')
+                .filter(String::isNotEmpty)
+            fun mergePayload(labelValue: String = label): String =
+                "${latestParts[0]}|${latestParts[1]}|" +
+                    "${points.joinToString(";")}|$labelValue|${stubs.joinToString(";")}"
+
+            var merged = mergePayload()
+            while (merged.toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES &&
+                stubs.isNotEmpty()
+            ) {
+                stubs = stubs.dropLast(1)
+                merged = mergePayload()
+            }
             while (merged.toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES &&
                 points.size > 2
             ) {
                 points = points.filterIndexed { index, _ ->
                     index == 0 || index == points.lastIndex || index % 2 == 0
                 }
-                merged = "${latestParts[0]}|${latestParts[1]}|" +
-                    "${points.joinToString(";")}|$label"
+                merged = mergePayload()
             }
             var boundedLabel = label
             while (merged.toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES &&
@@ -345,8 +356,7 @@ class BleNavClient private constructor(context: Context) {
                     0,
                     boundedLabel.offsetByCodePoints(0, count - 1)
                 )
-                merged = "${latestParts[0]}|${latestParts[1]}|" +
-                    "${points.joinToString(";")}|$boundedLabel"
+                merged = mergePayload(boundedLabel)
             }
             if (merged.toByteArray(Charsets.UTF_8).size <= MAX_PAYLOAD_BYTES) {
                 return merged.toByteArray(Charsets.UTF_8)
@@ -496,9 +506,9 @@ class BleNavClient private constructor(context: Context) {
 
     companion object {
         const val DEVICE_NAME = "ESP32-Nav"
-        private const val REQUESTED_MTU = 256
-        private const val MIN_WRITE_MTU = 203
-        private const val MAX_PAYLOAD_BYTES = 199
+        private const val REQUESTED_MTU = 512
+        private const val MIN_WRITE_MTU = 323
+        private const val MAX_PAYLOAD_BYTES = 320
         private const val SCAN_TIMEOUT_MILLIS = 10_000L
         private const val DIRECT_CONNECT_TIMEOUT_MILLIS = 3_000L
         private const val WRITE_INTERVAL_MILLIS = 150L

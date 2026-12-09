@@ -11,8 +11,9 @@ constexpr char kDeviceName[] = "ESP32-Nav";
 constexpr char kServiceUuid[] = "12345678-1234-1234-1234-1234567890ab";
 constexpr char kRouteCharacteristicUuid[] =
     "12345678-1234-1234-1234-1234567890ac";
-constexpr size_t kMaxPayloadBytes = 199;
+constexpr size_t kMaxPayloadBytes = 320;
 constexpr size_t kMaxRoutePoints = 25;
+constexpr size_t kMaxSideRoadStubs = 6;
 constexpr uint8_t kTouchAddress = 0x15;
 constexpr uint8_t kTouchSdaPin = 6;
 constexpr uint8_t kTouchSclPin = 7;
@@ -36,12 +37,20 @@ struct SmoothedRoutePoint {
   float y;
 };
 
+struct RouteSideRoadStub {
+  int x;
+  int y;
+  int angle;
+};
+
 struct RouteData {
   char arrow[3];
   char distance[kMaxPayloadBytes + 1];
   char label[kMaxPayloadBytes + 1];
   RoutePoint points[kMaxRoutePoints];
   size_t pointCount;
+  RouteSideRoadStub sideRoadStubs[kMaxSideRoadStubs];
+  size_t sideRoadStubCount;
 };
 
 LGFX display;
@@ -70,7 +79,7 @@ uint32_t lastTouchPollMs = 0;
 uint32_t touchStartedAtMs = 0;
 portMUX_TYPE payloadMux = portMUX_INITIALIZER_UNLOCKED;
 
-bool parseNumber(const char*& cursor, int& value) {
+bool parseNumber(const char*& cursor, int maximum, int& value) {
   if (*cursor < '0' || *cursor > '9') {
     return false;
   }
@@ -78,7 +87,8 @@ bool parseNumber(const char*& cursor, int& value) {
   value = 0;
   while (*cursor >= '0' && *cursor <= '9') {
     const int digit = *cursor - '0';
-    if (value > 24 || (value == 24 && digit > 0)) {
+    if (value > maximum / 10 ||
+        (value == maximum / 10 && digit > maximum % 10)) {
       return false;
     }
     value = value * 10 + digit;
@@ -158,6 +168,8 @@ bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
     return false;
   }
   char* thirdSeparator = strchr(secondSeparator + 1, '|');
+  char* fourthSeparator =
+      thirdSeparator == nullptr ? nullptr : strchr(thirdSeparator + 1, '|');
 
   const size_t distanceLength =
       static_cast<size_t>(secondSeparator - (firstSeparator + 1));
@@ -173,9 +185,14 @@ bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
 
   char* pointsEnd = thirdSeparator == nullptr ? text + length : thirdSeparator;
   if (thirdSeparator != nullptr) {
-    *thirdSeparator = '\0';
-    copySanitizedLabel(thirdSeparator + 1, candidate.label,
-                       sizeof(candidate.label));
+    char* labelEnd = fourthSeparator == nullptr ? text + length : fourthSeparator;
+    const size_t labelLength = static_cast<size_t>(labelEnd - (thirdSeparator + 1));
+    if (labelLength >= sizeof(candidate.label)) return false;
+    memcpy(candidate.label, thirdSeparator + 1, labelLength);
+    candidate.label[labelLength] = '\0';
+    char sanitizedLabel[kMaxPayloadBytes + 1] = {};
+    copySanitizedLabel(candidate.label, sanitizedLabel, sizeof(sanitizedLabel));
+    strlcpy(candidate.label, sanitizedLabel, sizeof(candidate.label));
   }
   const char* cursor = secondSeparator + 1;
   while (cursor < pointsEnd && *cursor != '\0') {
@@ -184,11 +201,11 @@ bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
     }
 
     RoutePoint& point = candidate.points[candidate.pointCount];
-    if (!parseNumber(cursor, point.x) || *cursor != ',') {
+    if (!parseNumber(cursor, 240, point.x) || *cursor != ',') {
       return false;
     }
     ++cursor;
-    if (!parseNumber(cursor, point.y)) {
+    if (!parseNumber(cursor, 240, point.y)) {
       return false;
     }
     ++candidate.pointCount;
@@ -202,6 +219,25 @@ bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
     ++cursor;
     if (*cursor == '\0') {
       return false;
+    }
+  }
+
+  if (fourthSeparator != nullptr) {
+    cursor = fourthSeparator + 1;
+    while (cursor < text + length && *cursor != '\0') {
+      if (candidate.sideRoadStubCount >= kMaxSideRoadStubs) return false;
+      RouteSideRoadStub& stub =
+          candidate.sideRoadStubs[candidate.sideRoadStubCount];
+      if (!parseNumber(cursor, 240, stub.x) || *cursor != ',') return false;
+      ++cursor;
+      if (!parseNumber(cursor, 240, stub.y) || *cursor != ',') return false;
+      ++cursor;
+      if (!parseNumber(cursor, 359, stub.angle)) return false;
+      ++candidate.sideRoadStubCount;
+      if (cursor >= text + length || *cursor == '\0') break;
+      if (*cursor != ';') return false;
+      ++cursor;
+      if (cursor >= text + length || *cursor == '\0') return false;
     }
   }
 
@@ -262,6 +298,33 @@ void drawSmoothedRouteSegment(const SmoothedRoutePoint& start,
                    static_cast<int>(lroundf(start.y)), jointRadius, color);
   frame.fillCircle(static_cast<int>(lroundf(end.x)),
                    static_cast<int>(lroundf(end.y)), jointRadius, color);
+}
+
+void drawSideRoadStubs() {
+  for (size_t stubIndex = 0; stubIndex < route.sideRoadStubCount; ++stubIndex) {
+    const RouteSideRoadStub& stub = route.sideRoadStubs[stubIndex];
+    const float radians = stub.angle * 3.14159265358979323846f / 180.0f;
+    const float dx = sinf(radians);
+    const float dy = -cosf(radians);
+    float previousX = static_cast<float>(stub.x);
+    float previousY = static_cast<float>(stub.y);
+    for (int segment = 0; segment < 6; ++segment) {
+      const float startFraction = segment / 5.0f;
+      const float endFraction = (segment + 1) / 6.0f;
+      const float endX = stub.x + dx * 34.0f * endFraction;
+      const float endY = stub.y + dy * 34.0f * endFraction;
+      const float red = 110.0f + (15.0f - 110.0f) * startFraction;
+      const float green = 115.0f + (16.0f - 115.0f) * startFraction;
+      const float blue = 125.0f + (18.0f - 125.0f) * startFraction;
+      const uint16_t color = frame.color565(
+          static_cast<uint8_t>(lroundf(red)),
+          static_cast<uint8_t>(lroundf(green)),
+          static_cast<uint8_t>(lroundf(blue)));
+      frame.drawWideLine(previousX, previousY, endX, endY, 2.5f, color);
+      previousX = endX;
+      previousY = endY;
+    }
+  }
 }
 
 void drawSmoothRoute() {
@@ -626,6 +689,7 @@ void renderFrame() {
     drawArrivalScreen();
   } else {
     frame.setClipRect(0, 68, 240, 240);
+    drawSideRoadStubs();
     drawSmoothRoute();
 
     if (route.pointCount > 0) {
@@ -676,7 +740,7 @@ class RouteServerCallbacks : public NimBLEServerCallbacks {
 
 void initializeBle() {
   NimBLEDevice::init(kDeviceName);
-  NimBLEDevice::setMTU(256);
+  NimBLEDevice::setMTU(512);
   NimBLEDevice::setSecurityAuth(false, false, false);
 
   NimBLEServer* server = NimBLEDevice::createServer();

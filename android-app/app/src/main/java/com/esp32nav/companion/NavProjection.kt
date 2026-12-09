@@ -1,6 +1,7 @@
 package com.esp32nav.companion
 
 import kotlin.math.atan2
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -18,6 +19,13 @@ data class NavigationInstruction(
 data class PixelPoint(
     val x: Int,
     val y: Int
+)
+
+data class ScreenSideRoadStub(
+    val x: Int,
+    val y: Int,
+    val angle: Int,
+    val distanceMeters: Double
 )
 
 data class SimulationSample(
@@ -42,8 +50,9 @@ object NavProjection {
     private const val VIEWPORT_BOTTOM = 225.0
     private const val SLICE_LOOKAHEAD_MULTIPLIER = 1.15
     private const val MAX_PACKET_POINTS = 20
-    private const val MAX_PACKET_BYTES = 199
+    private const val MAX_PACKET_BYTES = 320
     private const val MAX_LABEL_CHARACTERS = 24
+    private const val MAX_SIDE_ROAD_STUBS = 6
     private const val SIMPLIFICATION_TOLERANCE_PIXELS = 2.5
     private const val ROUTE_SMOOTHING_ALPHA = 0.24
     private const val ROUTE_RESET_DISTANCE_PIXELS = 80.0
@@ -96,11 +105,22 @@ object NavProjection {
         arrivalLabel: String? = null
     ): String {
         if (arrivalLabel != null) {
-            return encodePayload(NavigationInstruction("F", "0 m"), emptyList(), arrivalLabel)
+            return encodePayload(
+                NavigationInstruction("F", "0 m"),
+                emptyList(),
+                arrivalLabel,
+                emptyList()
+            )
         }
         val instruction = upcomingInstruction(currentLocation, route, matcher)
         val points = projectRoute(currentLocation, bearingDegrees, route, matcher)
-        return encodePayload(instruction, points, label)
+        val stubs = projectSideRoadStubs(
+            currentLocation,
+            bearingDegrees,
+            route,
+            desiredLookaheadRadiusMeters(currentLocation, route, matcher)
+        )
+        return encodePayload(instruction, points, label, stubs)
     }
 
     class RoutePayloadSmoother {
@@ -122,7 +142,8 @@ object NavProjection {
                 return encodePayload(
                     NavigationInstruction("F", "0 m"),
                     emptyList(),
-                    arrivalLabel
+                    arrivalLabel,
+                    emptyList()
                 )
             }
             val instruction = upcomingInstruction(currentLocation, route, matcher)
@@ -146,18 +167,37 @@ object NavProjection {
             )
             val stablePoints = stabilizeProjectedPoints(previousPoints, projected)
             previousPoints = stablePoints
-            return encodePayload(instruction, stablePoints, label)
+            val stubs = projectSideRoadStubs(
+                currentLocation,
+                bearingDegrees,
+                route,
+                currentLookahead
+            )
+            return encodePayload(instruction, stablePoints, label, stubs)
         }
     }
 
     private fun encodePayload(
         instruction: NavigationInstruction,
         points: List<PixelPoint>,
-        label: String
+        label: String,
+        sideRoadStubs: List<ScreenSideRoadStub>
     ): String {
         var payloadPoints = points
         var payloadLabel = sanitizeLabel(label)
-        var payload = formatPayload(instruction, payloadPoints, payloadLabel)
+        var payloadStubs = sideRoadStubs.take(MAX_SIDE_ROAD_STUBS)
+        var payload = formatPayload(
+            instruction,
+            payloadPoints,
+            payloadLabel,
+            payloadStubs
+        )
+        while (payload.toByteArray(Charsets.UTF_8).size > MAX_PACKET_BYTES &&
+            payloadStubs.isNotEmpty()
+        ) {
+            payloadStubs = payloadStubs.dropLast(1)
+            payload = formatPayload(instruction, payloadPoints, payloadLabel, payloadStubs)
+        }
         while (payload.toByteArray(Charsets.UTF_8).size > MAX_PACKET_BYTES &&
             payloadPoints.size > 2
         ) {
@@ -169,17 +209,17 @@ object NavProjection {
             } else {
                 listOf(payloadPoints.first(), payloadPoints.last())
             }
-            payload = formatPayload(instruction, payloadPoints, payloadLabel)
+            payload = formatPayload(instruction, payloadPoints, payloadLabel, payloadStubs)
         }
         while (payload.toByteArray(Charsets.UTF_8).size > MAX_PACKET_BYTES &&
             payloadLabel.isNotEmpty()
         ) {
             val characterCount = payloadLabel.codePointCount(0, payloadLabel.length)
             payloadLabel = truncateCodePoints(payloadLabel, characterCount - 1)
-            payload = formatPayload(instruction, payloadPoints, payloadLabel)
+            payload = formatPayload(instruction, payloadPoints, payloadLabel, payloadStubs)
         }
         require(payload.toByteArray(Charsets.UTF_8).size <= MAX_PACKET_BYTES) {
-            "Navigation payload exceeds the 200-byte BLE limit"
+            "Navigation payload exceeds the 320-byte BLE limit"
         }
         return payload
     }
@@ -338,6 +378,71 @@ object NavProjection {
             desiredLookaheadRadiusMeters(currentLocation, route, matcher),
             matcher
         ).points
+
+    fun projectSideRoadStubs(
+        currentLocation: GeoPoint,
+        bearingDegrees: Float,
+        route: NavigationRoute,
+        matcher: RouteProgressMatcher? = null
+    ): List<ScreenSideRoadStub> = projectSideRoadStubs(
+        currentLocation,
+        bearingDegrees,
+        route,
+        desiredLookaheadRadiusMeters(currentLocation, route, matcher)
+    )
+
+    private fun projectSideRoadStubs(
+        currentLocation: GeoPoint,
+        bearingDegrees: Float,
+        route: NavigationRoute,
+        lookaheadRadiusMeters: Double
+    ): List<ScreenSideRoadStub> {
+        if (route.sideRoads.isEmpty()) return emptyList()
+        val pixelsPerMeter =
+            USABLE_FORWARD_HEIGHT_PIXELS / lookaheadRadiusMeters.coerceAtLeast(1.0)
+        val bearingRadians = Math.toRadians(bearingDegrees.toDouble())
+        val candidates = route.sideRoads.mapNotNull { sideRoad ->
+            if (!sideRoad.latitude.isFinite() || !sideRoad.longitude.isFinite() ||
+                !sideRoad.compassBearing.isFinite()
+            ) {
+                return@mapNotNull null
+            }
+            val roadPoint = GeoPoint(sideRoad.latitude, sideRoad.longitude)
+            val (east, north) = localMeters(currentLocation, roadPoint)
+            val rightMeters = east * cos(bearingRadians) - north * sin(bearingRadians)
+            val forwardMeters = east * sin(bearingRadians) + north * cos(bearingRadians)
+            val x = (120.0 + rightMeters * pixelsPerMeter).roundToInt()
+            val y = (185.0 - forwardMeters * pixelsPerMeter).roundToInt()
+            if (x !in 20..220 || y !in 75..215) return@mapNotNull null
+            val screenAngle = (
+                ((sideRoad.compassBearing - bearingDegrees) % 360f + 360f) % 360f
+                ).roundToInt() % 360
+            ScreenSideRoadStub(
+                x = x,
+                y = y,
+                angle = screenAngle,
+                distanceMeters = distanceMeters(currentLocation, roadPoint)
+            )
+        }.sortedBy(ScreenSideRoadStub::distanceMeters)
+
+        val visible = mutableListOf<ScreenSideRoadStub>()
+        for (candidate in candidates) {
+            val overlapsSameDirection = visible.any { kept ->
+                pixelDistance(
+                    PixelPoint(candidate.x, candidate.y),
+                    PixelPoint(kept.x, kept.y)
+                ) < 16.0 && angularDifference(candidate.angle, kept.angle) <= 45
+            }
+            if (!overlapsSameDirection) visible += candidate
+            if (visible.size == MAX_SIDE_ROAD_STUBS) break
+        }
+        return visible
+    }
+
+    private fun angularDifference(first: Int, second: Int): Int {
+        val delta = abs(first - second)
+        return min(delta, 360 - delta)
+    }
 
     internal fun desiredLookaheadRadiusMeters(
         currentLocation: GeoPoint,
@@ -526,7 +631,8 @@ object NavProjection {
     private fun formatPayload(
         instruction: NavigationInstruction,
         points: List<PixelPoint>,
-        label: String
+        label: String,
+        sideRoadStubs: List<ScreenSideRoadStub>
     ): String = buildString {
         append(instruction.arrow)
         append('|')
@@ -535,6 +641,12 @@ object NavProjection {
         append(points.joinToString(";") { "${it.x},${it.y}" })
         append('|')
         append(label)
+        append('|')
+        append(
+            sideRoadStubs.joinToString(";") {
+                "${it.x},${it.y},${it.angle}"
+            }
+        )
     }
 
     private fun maneuverCode(type: String, modifier: String, exit: Int): String {
