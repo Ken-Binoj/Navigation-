@@ -547,8 +547,10 @@ void drawNavigationArrow(int centerX, int centerY) {
 void drawReadyScreen() {
   frame.setTextDatum(MC_DATUM);
   frame.setTextSize(2);
-  const float tiltX = fmaxf(-1.0f, fminf(1.0f, filteredAccelX));
-  const float tiltY = fmaxf(-1.0f, fminf(1.0f, filteredAccelY));
+  const float screenAx = filteredAccelY;
+  const float screenAy = -filteredAccelX;
+  const float tiltX = fmaxf(-1.0f, fminf(1.0f, screenAx));
+  const float tiltY = fmaxf(-1.0f, fminf(1.0f, screenAy));
   const int textX = static_cast<int>(lroundf(120.0f + tiltX * 6.0f));
   const int textOffsetY = static_cast<int>(lroundf(tiltY * 6.0f));
   const uint16_t readyGreen = frame.color565(0, 230, 118);
@@ -961,13 +963,15 @@ void updateIdleMotion() {
     filteredAccelY += (accelY - filteredAccelY) * filterAlpha;
   }
 
+  const float screenAx = filteredAccelY;
+  const float screenAy = -filteredAccelX;
   const uint32_t now = millis();
   const float dt = fminf((now - lastPhysicsUpdateAtMs) / 1000.0f, 0.05f);
   lastPhysicsUpdateAtMs = now;
   if (dt <= 0.0f) return;
 
-  const float gravityAngle = atan2f(filteredAccelY, filteredAccelX);
-  const float gravityMagnitude = hypotf(filteredAccelX, filteredAccelY);
+  const float gravityAngle = atan2f(screenAy, screenAx);
+  const float gravityMagnitude = hypotf(screenAx, screenAy);
   const float acceleration =
       22.0f * gravityMagnitude * sinf(gravityAngle - dotAngle);
   dotVelocity = (dotVelocity + acceleration * dt) * powf(0.12f, dt);
