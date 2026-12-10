@@ -102,8 +102,9 @@ bool isManeuver(const char* value, size_t length) {
     return value[0] == 'S' || value[0] == 'L' || value[0] == 'R' ||
            value[0] == 'U' || value[0] == 'F';
   }
-  return length == 2 && value[0] == 'O' && value[1] >= '1' &&
-         value[1] <= '6';
+  return length == 2 &&
+         ((value[0] == 'O' && value[1] >= '1' && value[1] <= '6') ||
+          (value[0] == 'S' && (value[1] == 'L' || value[1] == 'R')));
 }
 
 size_t utf8CharacterLength(uint8_t firstByte) {
@@ -311,8 +312,8 @@ void drawSideRoadStubs() {
     for (int segment = 0; segment < 6; ++segment) {
       const float startFraction = segment / 5.0f;
       const float endFraction = (segment + 1) / 6.0f;
-      const float endX = stub.x + dx * 34.0f * endFraction;
-      const float endY = stub.y + dy * 34.0f * endFraction;
+      const float endX = stub.x + dx * 44.0f * endFraction;
+      const float endY = stub.y + dy * 44.0f * endFraction;
       const float red = 110.0f + (15.0f - 110.0f) * startFraction;
       const float green = 115.0f + (16.0f - 115.0f) * startFraction;
       const float blue = 125.0f + (18.0f - 125.0f) * startFraction;
@@ -457,6 +458,23 @@ void drawArrow(const char* maneuver) {
   }
 
   constexpr uint16_t white = 0xFFFF;
+  if (strcmp(maneuver, "SL") == 0) {
+    drawSegment(120, 51, 120, 42, white);
+    drawIconQuadraticSegment(120.0f, 42.0f, 120.0f, 34.0f, 114.0f, 28.0f,
+                             white);
+    drawSegment(114, 28, 108, 22, white);
+    drawIconTriangle(100, 14, 113, 17, 103, 27, white);
+    return;
+  }
+  if (strcmp(maneuver, "SR") == 0) {
+    drawSegment(120, 51, 120, 42, white);
+    drawIconQuadraticSegment(120.0f, 42.0f, 120.0f, 34.0f, 126.0f, 28.0f,
+                             white);
+    drawSegment(126, 28, 132, 22, white);
+    drawIconTriangle(140, 14, 127, 17, 137, 27, white);
+    return;
+  }
+
   switch (maneuver[0]) {
     case 'S':
       drawSegment(120, 51, 120, 29, white);

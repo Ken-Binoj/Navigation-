@@ -15,7 +15,7 @@ import java.io.IOException
 
 class RouteRepositoryTest {
     @Test
-    fun parsesAlternativeRoutesAndFiltersPhantomManeuvers() = runBlocking {
+    fun parsesAlternativeRoutesAndRetainsDirectionalManeuvers() = runBlocking {
         val requestedHosts = mutableListOf<String>()
         val repository = RouteRepository(
             httpClient = respondingClient(
@@ -30,9 +30,27 @@ class RouteRepositoryTest {
         assertEquals(2, result.routes.size)
         assertEquals(100.0, result.route.totalDistanceMeters, 0.0)
         assertEquals(50.0, result.route.durationSeconds, 0.0)
-        assertEquals(listOf("continue", "turn", "arrive"), result.route.steps.map { it.type })
+        assertEquals(
+            listOf("continue", "turn", "turn", "arrive"),
+            result.route.steps.map { it.type }
+        )
         assertEquals(180.0, result.routes[1].totalDistanceMeters, 0.0)
         assertTrue(requestUrlHasAlternatives)
+    }
+
+    @Test
+    fun parsesRouteSummariesAndFallsBackForBlankSummaries() = runBlocking {
+        val repository = RouteRepository(
+            httpClient = respondingClient(
+                statusCodes = listOf(200),
+                requestedHosts = mutableListOf(),
+                responseBodies = listOf(ROUTE_SUMMARIES_JSON)
+            )
+        )
+
+        val routes = repository.fetchDrivingRoute(START, DESTINATION).routes
+
+        assertEquals(listOf("NH 544", "Route 2"), routes.map(NavigationRoute::summary))
     }
 
     @Test
@@ -50,6 +68,34 @@ class RouteRepositoryTest {
         assertEquals(
             listOf(RouteSideRoad(40.0, -73.0, 200f)),
             route.sideRoads
+        )
+    }
+
+    @Test
+    fun retainsOffRampAndForkManeuversAndFalseEntrySideRoads() = runBlocking {
+        val repository = RouteRepository(
+            httpClient = respondingClient(
+                statusCodes = listOf(200),
+                requestedHosts = mutableListOf(),
+                responseBodies = listOf(OFF_RAMP_FORK_JSON)
+            )
+        )
+
+        val route = repository.fetchDrivingRoute(START, DESTINATION).route
+
+        assertEquals(
+            listOf("off ramp", "fork", "arrive"),
+            route.steps.map { it.type }
+        )
+        assertEquals(
+            listOf(1, 2),
+            route.steps
+                .filter { it.type == "off ramp" || it.type == "fork" }
+                .map(RouteStep::routePointIndex)
+        )
+        assertEquals(
+            listOf(180f, 270f),
+            route.sideRoads.map(RouteSideRoad::compassBearing)
         )
     }
 
@@ -120,5 +166,9 @@ class RouteRepositoryTest {
             """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.9995,40.0005],[-72.999,40.001]]},"legs":[{"steps":[{"maneuver":{"type":"depart","modifier":"straight","location":[-73,40]},"distance":0},{"maneuver":{"type":"continue","modifier":"straight","location":[-72.9998,40.0002]},"distance":20},{"maneuver":{"type":"continue","modifier":"uturn","location":[-72.9997,40.0003]},"distance":10},{"maneuver":{"type":"turn","modifier":"slight left","bearing_before":0,"bearing_after":20,"location":[-72.9996,40.0004]},"distance":10},{"maneuver":{"type":"turn","modifier":"slight right","bearing_before":0,"bearing_after":40,"location":[-72.9995,40.0005]},"distance":20},{"maneuver":{"type":"arrive","location":[-72.999,40.001]},"distance":40}]}]},{"distance":180,"duration":70,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"steps":[]}]}]}"""
         private const val SIDE_ROADS_JSON =
             """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"steps":[{"maneuver":{"type":"depart","location":[-73,40]},"distance":0,"intersections":[{"location":[-73,40],"bearings":[10,100,200],"entry":[true,true,true],"in":0,"out":1}]}]}]}]}"""
+        private const val ROUTE_SUMMARIES_JSON =
+            """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"summary":"NH 544","steps":[]}]},{"distance":120,"duration":60,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"summary":"","steps":[]}]}]}"""
+        private const val OFF_RAMP_FORK_JSON =
+            """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.9995,40.0005],[-72.999,40.001]]},"legs":[{"steps":[{"maneuver":{"type":"depart","modifier":"straight","location":[-73,40]},"distance":0},{"maneuver":{"type":"off ramp","modifier":"slight right","location":[-72.9995,40.0005]},"distance":30,"intersections":[{"location":[-72.9995,40.0005],"bearings":[0,90,180,270],"entry":[true,true,false,false],"in":0,"out":1}]},{"maneuver":{"type":"fork","modifier":"slight left","location":[-72.999,40.001]},"distance":30},{"maneuver":{"type":"arrive","location":[-72.999,40.001]},"distance":40}]}]}]}"""
     }
 }

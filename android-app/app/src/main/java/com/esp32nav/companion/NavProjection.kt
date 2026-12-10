@@ -53,7 +53,7 @@ object NavProjection {
     private const val MAX_PACKET_BYTES = 320
     private const val MAX_LABEL_CHARACTERS = 24
     private const val MAX_SIDE_ROAD_STUBS = 6
-    private const val SIMPLIFICATION_TOLERANCE_PIXELS = 2.5
+    private const val SIMPLIFICATION_TOLERANCE_PIXELS = 1.5
     private const val ROUTE_SMOOTHING_ALPHA = 0.24
     private const val ROUTE_RESET_DISTANCE_PIXELS = 80.0
     private const val ROUTE_MATCH_BACKTRACK_WINDOW = 2
@@ -118,7 +118,8 @@ object NavProjection {
             currentLocation,
             bearingDegrees,
             route,
-            desiredLookaheadRadiusMeters(currentLocation, route, matcher)
+            desiredLookaheadRadiusMeters(currentLocation, route, matcher),
+            points
         )
         return encodePayload(instruction, points, label, stubs)
     }
@@ -171,7 +172,8 @@ object NavProjection {
                 currentLocation,
                 bearingDegrees,
                 route,
-                currentLookahead
+                currentLookahead,
+                stablePoints
             )
             return encodePayload(instruction, stablePoints, label, stubs)
         }
@@ -388,16 +390,20 @@ object NavProjection {
         currentLocation,
         bearingDegrees,
         route,
-        desiredLookaheadRadiusMeters(currentLocation, route, matcher)
+        desiredLookaheadRadiusMeters(currentLocation, route, matcher),
+        projectRoute(currentLocation, bearingDegrees, route, matcher)
     )
 
     private fun projectSideRoadStubs(
         currentLocation: GeoPoint,
         bearingDegrees: Float,
         route: NavigationRoute,
-        lookaheadRadiusMeters: Double
+        lookaheadRadiusMeters: Double,
+        renderedRoutePoints: List<PixelPoint>
     ): List<ScreenSideRoadStub> {
         if (route.sideRoads.isEmpty()) return emptyList()
+        val renderedCurve = sampleRoundedRouteCurve(renderedRoutePoints)
+        if (renderedCurve.size < 2) return emptyList()
         val pixelsPerMeter =
             USABLE_FORWARD_HEIGHT_PIXELS / lookaheadRadiusMeters.coerceAtLeast(1.0)
         val bearingRadians = Math.toRadians(bearingDegrees.toDouble())
@@ -411,12 +417,31 @@ object NavProjection {
             val (east, north) = localMeters(currentLocation, roadPoint)
             val rightMeters = east * cos(bearingRadians) - north * sin(bearingRadians)
             val forwardMeters = east * sin(bearingRadians) + north * cos(bearingRadians)
-            val x = (120.0 + rightMeters * pixelsPerMeter).roundToInt()
-            val y = (185.0 - forwardMeters * pixelsPerMeter).roundToInt()
+            val projectedX = 120.0 + rightMeters * pixelsPerMeter
+            val projectedY = 185.0 - forwardMeters * pixelsPerMeter
+            if (projectedX !in 20.0..220.0 || projectedY !in 75.0..215.0) {
+                return@mapNotNull null
+            }
+            val snapped = closestPointOnCurve(
+                ScreenCoordinate(projectedX, projectedY),
+                renderedCurve
+            ) ?: return@mapNotNull null
+            if (hypot(projectedX - snapped.point.x, projectedY - snapped.point.y) > 28.0) {
+                return@mapNotNull null
+            }
+            val x = snapped.point.x.roundToInt()
+            val y = snapped.point.y.roundToInt()
+            val projectedAngle = normalizeBearing(sideRoad.compassBearing - bearingDegrees)
+            val angleDifference = signedAngleDifference(projectedAngle, snapped.routeAngle)
+            if (abs(angleDifference) < 6f) return@mapNotNull null
+            val screenAngle = if (abs(angleDifference) <= 28f) {
+                normalizeBearing(
+                    snapped.routeAngle + if (angleDifference > 0f) 29f else -29f
+                )
+            } else {
+                projectedAngle
+            }.roundToInt() % 360
             if (x !in 20..220 || y !in 75..215) return@mapNotNull null
-            val screenAngle = (
-                ((sideRoad.compassBearing - bearingDegrees) % 360f + 360f) % 360f
-                ).roundToInt() % 360
             ScreenSideRoadStub(
                 x = x,
                 y = y,
@@ -438,6 +463,97 @@ object NavProjection {
         }
         return visible
     }
+
+    private fun sampleRoundedRouteCurve(points: List<PixelPoint>): List<ScreenCoordinate> {
+        if (points.size < 2) return emptyList()
+        if (points.size == 2) {
+            return listOf(
+                ScreenCoordinate(points[0].x.toDouble(), points[0].y.toDouble()),
+                ScreenCoordinate(points[1].x.toDouble(), points[1].y.toDouble())
+            )
+        }
+
+        val curve = mutableListOf(
+            ScreenCoordinate(points.first().x.toDouble(), points.first().y.toDouble())
+        )
+        var current = curve.first()
+        for (index in 1 until points.lastIndex) {
+            val previous = points[index - 1]
+            val vertex = points[index]
+            val next = points[index + 1]
+            val firstDistance = pixelDistance(previous, vertex)
+            val secondDistance = pixelDistance(vertex, next)
+            if (firstDistance == 0.0 || secondDistance == 0.0) {
+                curve += ScreenCoordinate(vertex.x.toDouble(), vertex.y.toDouble())
+                current = curve.last()
+                continue
+            }
+            val radius = minOf(0.28 * firstDistance, 0.28 * secondDistance, 14.0)
+            val before = ScreenCoordinate(
+                vertex.x + (previous.x - vertex.x) * radius / firstDistance,
+                vertex.y + (previous.y - vertex.y) * radius / firstDistance
+            )
+            val after = ScreenCoordinate(
+                vertex.x + (next.x - vertex.x) * radius / secondDistance,
+                vertex.y + (next.y - vertex.y) * radius / secondDistance
+            )
+            if (hypot(current.x - before.x, current.y - before.y) > 0.0) {
+                curve += before
+            }
+            repeat(8) { step ->
+                val t = (step + 1) / 8.0
+                val inverseT = 1.0 - t
+                curve += ScreenCoordinate(
+                    inverseT * inverseT * before.x +
+                        2.0 * inverseT * t * vertex.x + t * t * after.x,
+                    inverseT * inverseT * before.y +
+                        2.0 * inverseT * t * vertex.y + t * t * after.y
+                )
+            }
+            current = after
+        }
+        val last = points.last()
+        curve += ScreenCoordinate(last.x.toDouble(), last.y.toDouble())
+        return curve
+    }
+
+    private fun closestPointOnCurve(
+        target: ScreenCoordinate,
+        curve: List<ScreenCoordinate>
+    ): CurveSnap? {
+        var closest: CurveSnap? = null
+        var closestDistance = Double.POSITIVE_INFINITY
+        for (index in 1 until curve.size) {
+            val start = curve[index - 1]
+            val end = curve[index]
+            val deltaX = end.x - start.x
+            val deltaY = end.y - start.y
+            val segmentLengthSquared = deltaX * deltaX + deltaY * deltaY
+            if (segmentLengthSquared == 0.0) continue
+            val fraction = (
+                ((target.x - start.x) * deltaX + (target.y - start.y) * deltaY) /
+                    segmentLengthSquared
+                ).coerceIn(0.0, 1.0)
+            val point = ScreenCoordinate(
+                start.x + deltaX * fraction,
+                start.y + deltaY * fraction
+            )
+            val distance = hypot(target.x - point.x, target.y - point.y)
+            if (distance < closestDistance) {
+                closestDistance = distance
+                closest = CurveSnap(
+                    point = point,
+                    routeAngle = normalizeBearing(
+                        Math.toDegrees(atan2(deltaX, -deltaY)).toFloat()
+                    )
+                )
+            }
+        }
+        return closest
+    }
+
+    private fun signedAngleDifference(angle: Float, reference: Float): Float =
+        ((normalizeBearing(angle) - normalizeBearing(reference) + 540f) % 360f) - 180f
 
     private fun angularDifference(first: Int, second: Int): Int {
         val delta = abs(first - second)
@@ -653,9 +769,11 @@ object NavProjection {
         if (type == "arrive") return "F"
         if (type in ROUNDABOUT_TYPES) return "O${exit.coerceIn(1, 6)}"
         if (type == "uturn" || modifier.contains("uturn", ignoreCase = true)) return "U"
-        return when {
-            modifier.contains("left", ignoreCase = true) -> "L"
-            modifier.contains("right", ignoreCase = true) -> "R"
+        return when (modifier.lowercase(Locale.ROOT)) {
+            "slight left" -> "SL"
+            "slight right" -> "SR"
+            "left", "sharp left" -> "L"
+            "right", "sharp right" -> "R"
             else -> "S"
         }
     }
@@ -718,6 +836,11 @@ object NavProjection {
     )
 
     private data class ScreenCoordinate(val x: Double, val y: Double)
+
+    private data class CurveSnap(
+        val point: ScreenCoordinate,
+        val routeAngle: Float
+    )
 
     private data class VisibleRoute(
         val points: List<PixelPoint>,

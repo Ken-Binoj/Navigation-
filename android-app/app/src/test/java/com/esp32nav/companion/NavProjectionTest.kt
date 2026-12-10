@@ -99,6 +99,53 @@ class NavProjectionTest {
     }
 
     @Test
+    fun shallowForkStubIsNudgedOutwardAndAlignedStubIsDropped() {
+        val junction = northPoint(100.0)
+        val route = NavigationRoute(
+            points = listOf(northPoint(0.0), northPoint(500.0)),
+            steps = emptyList(),
+            sideRoads = listOf(
+                RouteSideRoad(junction.latitude, junction.longitude, 15f),
+                RouteSideRoad(junction.latitude, junction.longitude, 4f)
+            )
+        )
+
+        val stubs = NavProjection.projectSideRoadStubs(northPoint(0.0), 0f, route)
+
+        assertEquals(listOf(29), stubs.map(ScreenSideRoadStub::angle))
+    }
+
+    @Test
+    fun slightManeuverModifiersHaveDistinctArrowCodes() {
+        val points = listOf(northPoint(0.0), northPoint(500.0))
+        val cases = listOf(
+            Triple("off ramp", "slight left", "SL"),
+            Triple("fork", "slight right", "SR"),
+            Triple("on ramp", "sharp left", "L"),
+            Triple("merge", "sharp right", "R"),
+            Triple("turn", "left", "L"),
+            Triple("end of road", "right", "R"),
+            Triple("new name", "slight left", "SL"),
+            Triple("continue", "slight right", "SR"),
+            Triple("turn", "uturn", "U")
+        )
+
+        cases.forEach { (type, modifier, expectedArrow) ->
+            val route = NavigationRoute(
+                points = points,
+                steps = listOf(
+                    RouteStep(type, modifier, points.last(), 500.0, 1)
+                )
+            )
+
+            assertEquals(
+                expectedArrow,
+                NavProjection.upcomingInstruction(points.first(), route).arrow
+            )
+        }
+    }
+
+    @Test
     fun packetStaysWithinPointAndByteLimits() {
         val routePoints = (0..60).map { index ->
             GeoPoint(
@@ -114,7 +161,8 @@ class NavProjectionTest {
         assertEquals(5, fields.size)
         assertTrue(
             fields[0] in listOf(
-                "S", "L", "R", "U", "F", "O1", "O2", "O3", "O4", "O5", "O6"
+                "S", "L", "R", "SL", "SR", "U", "F",
+                "O1", "O2", "O3", "O4", "O5", "O6"
             )
         )
         assertTrue(fields[1].isNotBlank())

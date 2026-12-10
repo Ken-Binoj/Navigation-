@@ -29,6 +29,8 @@ Payloads are UTF-8 plain text, with no terminating newline:
   - `S` — Straight
   - `L` — Left turn
   - `R` — Right turn
+  - `SL` — Slight left / keep left / exit left
+  - `SR` — Slight right / keep right / exit right
   - `U` — U-turn
   - `F` — Finish / destination reached
   - `O1`–`O6` — Roundabout, take exit 1 through 6

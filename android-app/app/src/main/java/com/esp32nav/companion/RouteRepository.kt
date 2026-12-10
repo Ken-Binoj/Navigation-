@@ -8,7 +8,6 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Locale
-import kotlin.math.abs
 
 data class GeoPoint(
     val latitude: Double,
@@ -35,7 +34,8 @@ data class NavigationRoute(
     val steps: List<RouteStep>,
     val totalDistanceMeters: Double = 0.0,
     val durationSeconds: Double = 0.0,
-    val sideRoads: List<RouteSideRoad> = emptyList()
+    val sideRoads: List<RouteSideRoad> = emptyList(),
+    val summary: String = ""
 ) : java.io.Serializable
 
 data class RouteFetchResult(
@@ -138,12 +138,12 @@ class RouteRepository(
         if (routeArray.length() == 0) throw JSONException("OSRM returned no routes")
         return buildList(minOf(routeArray.length(), MAX_ALTERNATIVE_ROUTES)) {
             for (index in 0 until minOf(routeArray.length(), MAX_ALTERNATIVE_ROUTES)) {
-                add(parseRoute(routeArray.getJSONObject(index)))
+                add(parseRoute(routeArray.getJSONObject(index), index + 1))
             }
         }
     }
 
-    private fun parseRoute(route: JSONObject): NavigationRoute {
+    private fun parseRoute(route: JSONObject, routeNumber: Int): NavigationRoute {
         val coordinateArray =
             route.getJSONObject("geometry").getJSONArray("coordinates")
         val points = buildList(coordinateArray.length()) {
@@ -164,6 +164,7 @@ class RouteRepository(
         val steps = mutableListOf<RouteStep>()
         val sideRoads = mutableListOf<RouteSideRoad>()
         val legs = route.getJSONArray("legs")
+        val firstLegSummary = legs.optJSONObject(0)?.optString("summary").orEmpty()
         for (legIndex in 0 until legs.length()) {
             val legSteps = legs.getJSONObject(legIndex).getJSONArray("steps")
             for (stepIndex in 0 until legSteps.length()) {
@@ -177,7 +178,7 @@ class RouteRepository(
                 )
                 val type = maneuver.optString("type")
                 val modifier = maneuver.optString("modifier")
-                if (shouldIgnoreManeuver(type, modifier, maneuver)) continue
+                if (shouldIgnoreManeuver(type, modifier)) continue
                 steps += RouteStep(
                     type = type,
                     modifier = modifier,
@@ -197,7 +198,8 @@ class RouteRepository(
             steps = steps,
             totalDistanceMeters = route.optDouble("distance", 0.0),
             durationSeconds = route.optDouble("duration", 0.0),
-            sideRoads = sideRoads
+            sideRoads = sideRoads,
+            summary = firstLegSummary.ifBlank { "Route $routeNumber" }
         )
     }
 
@@ -216,9 +218,7 @@ class RouteRepository(
             val incomingIndex = intersection.optInt("in", -1)
             val outgoingIndex = intersection.optInt("out", -1)
             for (bearingIndex in 0 until bearings.length()) {
-                if (bearingIndex == incomingIndex || bearingIndex == outgoingIndex ||
-                    bearingIndex >= entries.length()
-                ) {
+                if (bearingIndex == incomingIndex || bearingIndex == outgoingIndex) {
                     continue
                 }
                 val bearing = bearings.optInt(bearingIndex, -1)
@@ -235,17 +235,12 @@ class RouteRepository(
 
     private fun shouldIgnoreManeuver(
         type: String,
-        modifier: String,
-        maneuver: JSONObject
+        modifier: String
     ): Boolean {
-        if (modifier.equals("uturn", ignoreCase = true)) return false
-        if (type in IGNORED_MANEUVER_TYPES) return true
-        if (!modifier.startsWith("slight ", ignoreCase = true)) return false
-        val before = maneuver.optDouble("bearing_before", Double.NaN)
-        val after = maneuver.optDouble("bearing_after", Double.NaN)
-        if (!before.isFinite() || !after.isFinite()) return true
-        val turnAngle = abs(((after - before + 540.0) % 360.0) - 180.0)
-        return turnAngle < SLIGHT_TURN_MIN_ANGLE_DEGREES
+        val normalizedType = type.lowercase(Locale.ROOT)
+        if (normalizedType == "depart" || normalizedType == "notification") return true
+        return (normalizedType == "new name" || normalizedType == "continue") &&
+            modifier.lowercase(Locale.ROOT) !in DIRECTIONAL_MODIFIERS
     }
 
     private fun closestPointIndex(points: List<GeoPoint>, target: GeoPoint): Int =
@@ -264,9 +259,15 @@ class RouteRepository(
         private const val PRIMARY_OSRM_URL = "https://router.project-osrm.org"
         private const val BACKUP_OSRM_URL = "https://routing.openstreetmap.de/routed-car"
         private const val MAX_ALTERNATIVE_ROUTES = 3
-        private const val SLIGHT_TURN_MIN_ANGLE_DEGREES = 35.0
-        private val IGNORED_MANEUVER_TYPES =
-            setOf("depart", "new name", "notification", "continue")
+        private val DIRECTIONAL_MODIFIERS = setOf(
+            "slight left",
+            "slight right",
+            "left",
+            "right",
+            "sharp left",
+            "sharp right",
+            "uturn"
+        )
         private val ROUNDABOUT_TYPES = setOf("roundabout", "rotary", "roundabout turn")
 
         const val FALLBACK_PLACE_NAME = "Current Loc"

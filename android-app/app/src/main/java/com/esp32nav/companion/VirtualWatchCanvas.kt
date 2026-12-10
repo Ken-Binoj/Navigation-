@@ -151,7 +151,7 @@ private fun parsePreviewPayload(payload: String): PreviewPayload? {
     val parts = payload.split('|', limit = 5)
     if (parts.size !in 3..5 || parts[0].isBlank() || parts[1].isBlank()) return null
     val arrow = parts[0]
-    if (arrow !in setOf("S", "L", "R", "U", "F") &&
+    if (arrow !in setOf("S", "L", "R", "SL", "SR", "U", "F") &&
         !ROUNDABOUT_CODE.matches(arrow)
     ) {
         return null
@@ -201,8 +201,8 @@ private fun DrawScope.drawSideRoadStub(stub: ScreenSideRoadStub) {
     val radians = Math.toRadians(stub.angle.toDouble())
     val start = Offset(stub.x.toFloat(), stub.y.toFloat())
     val end = Offset(
-        stub.x + kotlin.math.sin(radians).toFloat() * 34f,
-        stub.y - kotlin.math.cos(radians).toFloat() * 34f
+        stub.x + kotlin.math.sin(radians).toFloat() * 44f,
+        stub.y - kotlin.math.cos(radians).toFloat() * 44f
     )
     drawLine(
         brush = Brush.linearGradient(
@@ -378,6 +378,30 @@ private fun DrawScope.drawManeuverArrow(arrow: String) {
                 }
             )
             drawTriangle(126f, 13f, 140f, 22f, 126f, 31f, white)
+        }
+
+        "SL" -> {
+            drawIconPath(
+                Path().apply {
+                    moveTo(120f, 51f)
+                    lineTo(120f, 42f)
+                    quadraticTo(120f, 34f, 114f, 28f)
+                    lineTo(108f, 22f)
+                }
+            )
+            drawTriangle(100f, 14f, 113f, 17f, 103f, 27f, white)
+        }
+
+        "SR" -> {
+            drawIconPath(
+                Path().apply {
+                    moveTo(120f, 51f)
+                    lineTo(120f, 42f)
+                    quadraticTo(120f, 34f, 126f, 28f)
+                    lineTo(132f, 22f)
+                }
+            )
+            drawTriangle(140f, 14f, 127f, 17f, 137f, 27f, white)
         }
 
         "U" -> {

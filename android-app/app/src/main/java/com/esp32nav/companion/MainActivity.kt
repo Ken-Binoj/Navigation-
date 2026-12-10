@@ -29,15 +29,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -156,6 +153,7 @@ private fun NavigationScreen() {
     var isFetchingRoute by remember { mutableStateOf(false) }
     var isResolvingSharedRoute by remember { mutableStateOf(false) }
     var sharedDestination by remember { mutableStateOf<SharedDestination?>(null) }
+    var routeStartLocation by remember { mutableStateOf<GeoPoint?>(null) }
     var sharedRouteAvailable by remember { mutableStateOf(false) }
     var tripActive by remember { mutableStateOf(false) }
     var isRerouting by remember { mutableStateOf(false) }
@@ -240,6 +238,87 @@ private fun NavigationScreen() {
         }
     }
 
+    fun startTrip() {
+        val destination = sharedDestination ?: return
+        withPermissions(tripPermissions()) {
+            withBluetoothEnabled {
+                withNotificationPermission {
+                    scope.launch {
+                        placeNameResolver.reset()
+                        currentPlaceName = RouteRepository.FALLBACK_PLACE_NAME
+                        lastSentPlaceName = ""
+                        servicePayload = null
+                        liveLocationEligibleForGeocoding = false
+                        tripActive = true
+                        liveGpsMode = true
+                        locationMessage = "Waiting for GPS fix…"
+                        if (connectionState == BleConnectionState.Disconnected) {
+                            bleClient.connect()
+                        }
+                        val serviceIntent = Intent(
+                            context,
+                            NavForegroundService::class.java
+                        ).apply {
+                            action = NavForegroundService.ACTION_START_TRIP
+                            putExtra(
+                                NavForegroundService.EXTRA_ROUTE,
+                                route as java.io.Serializable
+                            )
+                            putExtra(
+                                NavForegroundService.EXTRA_DESTINATION_LATITUDE,
+                                destination.lat
+                            )
+                            putExtra(
+                                NavForegroundService.EXTRA_DESTINATION_LONGITUDE,
+                                destination.lon
+                            )
+                            putExtra(NavForegroundService.EXTRA_DESTINATION_NAME, destination.name)
+                        }
+                        ContextCompat.startForegroundService(context, serviceIntent)
+                    }
+                }
+            }
+        }
+    }
+
+    fun startSimulation() {
+        tripActive = false
+        liveGpsMode = false
+        liveSample = null
+        liveLocationEligibleForGeocoding = false
+        locationMessage = "Simulator ready"
+        servicePayload = null
+        lastSentPlaceName = ""
+        progress = 0f
+        routeMatcher.reset()
+        sharedRouteAvailable = false
+        routeLoaded = true
+        context.stopService(Intent(context, NavForegroundService::class.java))
+
+        if (connectionState == BleConnectionState.Disconnected) {
+            withPermissions(bluetoothPermissions()) {
+                withBluetoothEnabled {
+                    if (connectionState == BleConnectionState.Disconnected) {
+                        bleClient.connect()
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelRouteSelection() {
+        routeLoaded = false
+        sharedRouteAvailable = false
+        sharedDestination = null
+        routeStartLocation = null
+        route = RouteRepository.FALLBACK_ROUTE
+        availableRoutes = listOf(RouteRepository.FALLBACK_ROUTE)
+        selectedRouteIndex = 0
+        progress = 0f
+        routeMessage = ""
+        retryAction = null
+    }
+
     fun loadSharedRoute(destination: SharedDestination) {
         scope.launch {
             isResolvingSharedRoute = true
@@ -289,6 +368,7 @@ private fun NavigationScreen() {
                 liveSample = NavProjection.positionAtProgress(route.points, 0f)
                     .let { SimulationSample(start, it.bearingDegrees) }
                 sharedDestination = destination
+                routeStartLocation = start
                 sharedRouteAvailable = true
                 routeLoaded = true
                 routeMessage = "Driving route loaded · ${formatRouteDistance(route.totalDistanceMeters)}"
@@ -306,6 +386,7 @@ private fun NavigationScreen() {
             placeNameResolver.reset()
             currentPlaceName = RouteRepository.FALLBACK_PLACE_NAME
             sharedDestination = null
+            routeStartLocation = null
             sharedRouteAvailable = false
             routeLoaded = false
             routeMessage = "Resolving destination…"
@@ -337,6 +418,7 @@ private fun NavigationScreen() {
             placeNameResolver.reset()
             currentPlaceName = RouteRepository.FALLBACK_PLACE_NAME
             sharedDestination = null
+            routeStartLocation = null
             sharedRouteAvailable = false
             routeLoaded = false
             retryAction = null
@@ -635,7 +717,10 @@ private fun NavigationScreen() {
     val nextTurnMeters =
         NavProjection.distanceToNextTurnMeters(activeSample.location, route, routeMatcher)
     val latestPayload = rememberUpdatedState(payload)
-    val latestRouteLoaded = rememberUpdatedState(routeLoaded && !tripActive)
+    val showingRouteSelection =
+        sharedRouteAvailable && sharedDestination != null && !tripActive
+    val latestRouteLoaded =
+        rememberUpdatedState(routeLoaded && !tripActive && !showingRouteSelection)
 
     LaunchedEffect(connectionState) {
         if (connectionState == BleConnectionState.Connected) {
@@ -666,7 +751,28 @@ private fun NavigationScreen() {
         modifier = Modifier.fillMaxSize(),
         color = Color(0xFF090B10)
     ) {
-        Column(
+        if (showingRouteSelection && sharedDestination != null) {
+            val destination = sharedDestination!!
+            RouteSelectionMap(
+                routes = availableRoutes,
+                selectedRouteIndex = selectedRouteIndex,
+                start = routeStartLocation ?: route.points.first(),
+                destination = GeoPoint(destination.lat, destination.lon),
+                destinationName = destination.name,
+                onRouteSelected = { index ->
+                    availableRoutes.getOrNull(index)?.let { selected ->
+                        selectedRouteIndex = index
+                        route = selected
+                        routeMatcher.reset()
+                        progress = 0f
+                    }
+                },
+                onStartTrip = { startTrip() },
+                onSimulate = { startSimulation() },
+                onCancel = { cancelRouteSelection() },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
@@ -740,7 +846,7 @@ private fun NavigationScreen() {
                 }
             }
             sharedDestination?.let { destination ->
-                if (sharedRouteAvailable || isResolvingSharedRoute) {
+                if (tripActive) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -753,143 +859,50 @@ private fun NavigationScreen() {
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 14.sp
                         )
-                        if (sharedRouteAvailable) {
-                            Text(
-                                text = formatRouteDistance(route.totalDistanceMeters),
-                                modifier = Modifier.padding(top = 2.dp),
-                                color = Color(0xFF9AA4B2),
-                                fontSize = 12.sp
+                        Text(
+                            text = "${formatRouteDistance(route.totalDistanceMeters)} · " +
+                                formatRouteDuration(route.durationSeconds),
+                            modifier = Modifier.padding(top = 2.dp),
+                            color = Color(0xFF9AA4B2),
+                            fontSize = 12.sp
+                        )
+                        Button(
+                            onClick = {
+                                tripActive = false
+                                liveGpsMode = false
+                                liveSample = null
+                                liveLocationEligibleForGeocoding = false
+                                locationMessage = "Simulator ready"
+                                servicePayload = null
+                                lastSentPlaceName = ""
+                                routeLoaded = false
+                                sharedRouteAvailable = false
+                                sharedDestination = null
+                                routeStartLocation = null
+                                route = RouteRepository.FALLBACK_ROUTE
+                                availableRoutes = listOf(RouteRepository.FALLBACK_ROUTE)
+                                selectedRouteIndex = 0
+                                progress = 0f
+                                routeMessage = ""
+                                retryAction = null
+                                context.stopService(
+                                    Intent(context, NavForegroundService::class.java)
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFB3261E)
                             )
-                            if (availableRoutes.size > 1) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 6.dp)
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    availableRoutes.forEachIndexed { index, option ->
-                                        FilterChip(
-                                            selected = index == selectedRouteIndex,
-                                            onClick = {
-                                                selectedRouteIndex = index
-                                                route = option
-                                                routeMatcher.reset()
-                                                progress = 0f
-                                            },
-                                            label = {
-                                                Text(
-                                                    "Route ${index + 1} • " +
-                                                        formatRouteDistance(option.totalDistanceMeters)
-                                                )
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                            if (tripActive) {
-                                Button(
-                                    onClick = {
-                                        tripActive = false
-                                        liveGpsMode = false
-                                        liveSample = null
-                                        liveLocationEligibleForGeocoding = false
-                                        locationMessage = "Simulator ready"
-                                        servicePayload = null
-                                        lastSentPlaceName = ""
-                                        routeLoaded = false
-                                        sharedRouteAvailable = false
-                                        sharedDestination = null
-                                        route = RouteRepository.FALLBACK_ROUTE
-                                        availableRoutes = listOf(RouteRepository.FALLBACK_ROUTE)
-                                        selectedRouteIndex = 0
-                                        progress = 0f
-                                        routeMessage = ""
-                                        retryAction = null
-                                        context.stopService(
-                                            Intent(context, NavForegroundService::class.java)
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 4.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = Color(0xFFB3261E)
-                                    )
-                                ) {
-                                    Text("End Trip")
-                                }
-                            } else {
-                                Button(
-                                    onClick = {
-                                        withPermissions(tripPermissions()) {
-                                            withBluetoothEnabled {
-                                                withNotificationPermission {
-                                                    scope.launch {
-                                                        val destination =
-                                                            sharedDestination ?: return@launch
-                                                        placeNameResolver.reset()
-                                                        currentPlaceName =
-                                                            RouteRepository.FALLBACK_PLACE_NAME
-                                                        lastSentPlaceName = ""
-                                                        servicePayload = null
-                                                        liveLocationEligibleForGeocoding = false
-                                                        tripActive = true
-                                                        liveGpsMode = true
-                                                        locationMessage = "Waiting for GPS fix…"
-                                                        if (connectionState ==
-                                                            BleConnectionState.Disconnected
-                                                        ) {
-                                                            bleClient.connect()
-                                                        }
-                                                        val serviceIntent = Intent(
-                                                            context,
-                                                            NavForegroundService::class.java
-                                                        ).apply {
-                                                            action =
-                                                                NavForegroundService.ACTION_START_TRIP
-                                                            putExtra(
-                                                                NavForegroundService.EXTRA_ROUTE,
-                                                                route as java.io.Serializable
-                                                            )
-                                                            putExtra(
-                                                                NavForegroundService.EXTRA_DESTINATION_LATITUDE,
-                                                                destination.lat
-                                                            )
-                                                            putExtra(
-                                                                NavForegroundService.EXTRA_DESTINATION_LONGITUDE,
-                                                                destination.lon
-                                                            )
-                                                            putExtra(
-                                                                NavForegroundService.EXTRA_DESTINATION_NAME,
-                                                                destination.name
-                                                            )
-                                                        }
-                                                        ContextCompat.startForegroundService(
-                                                            context,
-                                                            serviceIntent
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 7.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = Color(0xFF168A54)
-                                    )
-                                ) {
-                                    Text("Start Trip")
-                                }
-                            }
+                        ) {
+                            Text("End Trip")
                         }
                     }
                 }
             }
 
-            if (routeLoaded) {
+            if (routeLoaded && !showingRouteSelection) {
                 Spacer(Modifier.height(12.dp))
                 Text(
                     text = "RAW BLE PAYLOAD",
@@ -932,14 +945,16 @@ private fun NavigationScreen() {
             }
 
             Spacer(Modifier.height(12.dp))
-            Button(
-                onClick = { fetchTestRoute() },
-                enabled = !isFetchingRoute && !tripActive,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(if (isFetchingRoute) "Fetching Route…" else "Fetch Test Route")
+            if (!showingRouteSelection) {
+                Button(
+                    onClick = { fetchTestRoute() },
+                    enabled = !isFetchingRoute && !tripActive,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (isFetchingRoute) "Fetching Route…" else "Fetch Test Route")
+                }
             }
-            if (routeLoaded) {
+            if (routeLoaded && !showingRouteSelection) {
                 Text(
                     text = "From %.4f, %.4f → %.4f, %.4f".format(
                         RouteRepository.SAMPLE_START.latitude,
