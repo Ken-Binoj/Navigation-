@@ -833,7 +833,7 @@ private fun NavigationScreen() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.height(20.dp),
+                        modifier = Modifier.size(20.dp),
                         color = Color(0xFF00D9FF),
                         strokeWidth = 2.dp
                     )

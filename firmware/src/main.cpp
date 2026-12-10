@@ -14,6 +14,15 @@ constexpr char kRouteCharacteristicUuid[] =
 constexpr size_t kMaxPayloadBytes = 320;
 constexpr size_t kMaxRoutePoints = 25;
 constexpr size_t kMaxSideRoadStubs = 6;
+constexpr uint8_t kImuAddressLow = 0x6A;
+constexpr uint8_t kImuAddressHigh = 0x6B;
+constexpr uint8_t kImuWhoAmIRegister = 0x00;
+constexpr uint8_t kImuControl1Register = 0x02;
+constexpr uint8_t kImuAccelControlRegister = 0x03;
+constexpr uint8_t kImuSensorEnableRegister = 0x08;
+constexpr uint8_t kImuAccelDataRegister = 0x35;
+constexpr uint32_t kReadyFrameIntervalMs = 33;
+constexpr uint32_t kReadyArrowRiseDurationMs = 1600;
 constexpr uint8_t kTouchAddress = 0x15;
 constexpr uint8_t kTouchSdaPin = 6;
 constexpr uint8_t kTouchSclPin = 7;
@@ -59,6 +68,17 @@ RouteData route = {};
 char pendingPayload[kMaxPayloadBytes + 1] = {};
 size_t pendingPayloadLength = 0;
 volatile bool needsRedraw = false;
+bool readyScreen = true;
+bool imuAvailable = false;
+bool accelFilterInitialized = false;
+uint8_t imuAddress = kImuAddressLow;
+float filteredAccelX = 0.0f;
+float filteredAccelY = 0.0f;
+float dotAngle = 1.570796327f;
+float dotVelocity = 0.0f;
+uint32_t startupStartedAtMs = 0;
+uint32_t lastReadyFrameAtMs = 0;
+uint32_t lastPhysicsUpdateAtMs = 0;
 char currentPlaceName[kMaxPayloadBytes + 1] = {};
 uint32_t placeBannerVisibleUntilMs = 0;
 bool wasTouching = false;
@@ -511,9 +531,7 @@ void drawArrow(const char* maneuver) {
   }
 }
 
-void drawNavigationArrow() {
-  constexpr int centerX = 120;
-  constexpr int centerY = 185;
+void drawNavigationArrow(int centerX, int centerY) {
   const uint16_t outline = frame.color565(15, 25, 30);
   const uint16_t green = frame.color565(0, 230, 118);
   frame.fillTriangle(centerX, centerY - 10, centerX - 9, centerY + 10,
@@ -524,6 +542,43 @@ void drawNavigationArrow() {
                      centerX, centerY + 3, green);
   frame.fillTriangle(centerX, centerY - 8, centerX, centerY + 3,
                      centerX + 7, centerY + 8, green);
+}
+
+void drawReadyScreen() {
+  frame.setTextDatum(MC_DATUM);
+  frame.setTextSize(2);
+  const float tiltX = fmaxf(-1.0f, fminf(1.0f, filteredAccelX));
+  const float tiltY = fmaxf(-1.0f, fminf(1.0f, filteredAccelY));
+  const int textX = static_cast<int>(lroundf(120.0f + tiltX * 6.0f));
+  const int textOffsetY = static_cast<int>(lroundf(tiltY * 6.0f));
+  const uint16_t readyGreen = frame.color565(0, 230, 118);
+  const uint16_t cyan = frame.color565(0, 240, 255);
+  const uint16_t red = frame.color565(255, 55, 55);
+  const char* words[] = {"READY", "FOR", "ADVENTURE"};
+  const uint16_t colors[] = {readyGreen, cyan, red};
+  const int textY[] = {72, 101, 130};
+  for (size_t index = 0; index < 3; ++index) {
+    frame.setTextColor(colors[index], 0x0000);
+    frame.drawString(words[index], textX - 1, textY[index] + textOffsetY);
+    frame.drawString(words[index], textX, textY[index] + textOffsetY);
+    frame.drawString(words[index], textX + 1, textY[index] + textOffsetY);
+  }
+
+  const uint32_t elapsed = millis() - startupStartedAtMs;
+  const float progress = constrain(
+      static_cast<float>(elapsed) / kReadyArrowRiseDurationMs, 0.0f, 1.0f);
+  const float easedProgress = progress * progress * (3.0f - 2.0f * progress);
+  const int arrowCenterX = static_cast<int>(lroundf(120.0f + tiltX * 13.0f));
+  const int arrowCenterY = static_cast<int>(
+      lroundf(260.0f + (185.0f - 260.0f) * easedProgress + tiltY * 13.0f));
+  drawNavigationArrow(arrowCenterX, arrowCenterY);
+
+  constexpr float rimRadius = 110.0f;
+  const int dotX = static_cast<int>(lroundf(120.0f + rimRadius * cosf(dotAngle)));
+  const int dotY = static_cast<int>(lroundf(120.0f + rimRadius * sinf(dotAngle)));
+  frame.fillCircle(dotX, dotY, 6, frame.color565(255, 45, 45));
+  frame.fillCircle(dotX - 2, dotY - 2, 2, frame.color565(255, 190, 190));
+  frame.setTextDatum(TL_DATUM);
 }
 
 void fitTextToWidth(const char* source, char* output, size_t outputSize,
@@ -703,7 +758,9 @@ void renderFrame() {
   frame.fillScreen(0x0000);
   frame.setClipRect(0, 0, 240, 240);
 
-  if (route.arrow[0] == 'F') {
+  if (readyScreen) {
+    drawReadyScreen();
+  } else if (route.arrow[0] == 'F') {
     drawArrivalScreen();
   } else {
     frame.setClipRect(0, 68, 240, 240);
@@ -711,9 +768,8 @@ void renderFrame() {
     drawSmoothRoute();
 
     if (route.pointCount > 0) {
-      const RoutePoint& start = route.points[0];
       const RoutePoint& finish = route.points[route.pointCount - 1];
-      drawNavigationArrow();
+      drawNavigationArrow(120, 185);
       frame.fillCircle(finish.x, finish.y, 7, 0xF800);
     }
 
@@ -827,6 +883,95 @@ bool readTouchSample(TouchSample& sample) {
   sample.x = ((coordinates[0] & 0x0F) << 8) | coordinates[1];
   sample.y = ((coordinates[2] & 0x0F) << 8) | coordinates[3];
   return true;
+}
+
+bool readImuRegisters(uint8_t address, uint8_t registerAddress,
+                     uint8_t* output, size_t outputLength) {
+  Wire.beginTransmission(address);
+  Wire.write(registerAddress);
+  if (Wire.endTransmission(false) != 0) return false;
+  const uint8_t received = Wire.requestFrom(
+      address, static_cast<uint8_t>(outputLength));
+  if (received != outputLength) return false;
+  for (size_t index = 0; index < outputLength; ++index) {
+    const int value = Wire.read();
+    if (value < 0) return false;
+    output[index] = static_cast<uint8_t>(value);
+  }
+  return true;
+}
+
+bool writeImuRegister(uint8_t registerAddress, uint8_t value) {
+  Wire.beginTransmission(imuAddress);
+  Wire.write(registerAddress);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool initializeImu() {
+  constexpr uint8_t addresses[] = {kImuAddressHigh, kImuAddressLow};
+  bool found = false;
+  for (const uint8_t address : addresses) {
+    uint8_t chipId = 0;
+    if (readImuRegisters(address, kImuWhoAmIRegister, &chipId, 1) &&
+        chipId == 0x05) {
+      imuAddress = address;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    Serial.println("QMI8658 not found; startup gravity marker will stay fixed");
+    return false;
+  }
+
+  if (!writeImuRegister(kImuControl1Register, 0x40) ||
+      !writeImuRegister(kImuAccelControlRegister, 0x15) ||
+      !writeImuRegister(kImuSensorEnableRegister, 0x01)) {
+    Serial.println("QMI8658 initialization failed; gravity marker will stay fixed");
+    return false;
+  }
+  Serial.printf("QMI8658 initialized at 0x%02X\n", imuAddress);
+  return true;
+}
+
+void updateIdleMotion() {
+  if (!imuAvailable) return;
+  uint8_t data[6] = {};
+  if (!readImuRegisters(imuAddress, kImuAccelDataRegister, data,
+                        sizeof(data))) {
+    return;
+  }
+
+  const int16_t rawX = static_cast<int16_t>(
+      static_cast<uint16_t>(data[0]) |
+      (static_cast<uint16_t>(data[1]) << 8));
+  const int16_t rawY = static_cast<int16_t>(
+      static_cast<uint16_t>(data[2]) |
+      (static_cast<uint16_t>(data[3]) << 8));
+  const float accelX = rawX / 8192.0f;
+  const float accelY = rawY / 8192.0f;
+  if (!accelFilterInitialized) {
+    filteredAccelX = accelX;
+    filteredAccelY = accelY;
+    accelFilterInitialized = true;
+  } else {
+    constexpr float filterAlpha = 0.2f;
+    filteredAccelX += (accelX - filteredAccelX) * filterAlpha;
+    filteredAccelY += (accelY - filteredAccelY) * filterAlpha;
+  }
+
+  const uint32_t now = millis();
+  const float dt = fminf((now - lastPhysicsUpdateAtMs) / 1000.0f, 0.05f);
+  lastPhysicsUpdateAtMs = now;
+  if (dt <= 0.0f) return;
+
+  const float gravityAngle = atan2f(filteredAccelY, filteredAccelX);
+  const float gravityMagnitude = hypotf(filteredAccelX, filteredAccelY);
+  const float acceleration =
+      22.0f * gravityMagnitude * sinf(gravityAngle - dotAngle);
+  dotVelocity = (dotVelocity + acceleration * dt) * powf(0.12f, dt);
+  dotAngle = fmodf(dotAngle + dotVelocity * dt, 2.0f * PI);
 }
 
 bool validTouchCoordinates(const TouchSample& sample) {
@@ -974,16 +1119,10 @@ void setup() {
   }
 
   initializeTouch();
-
-  constexpr char kStartupPayload[] =
-      "R|0.5 km|65,185;85,155;115,165;135,120;175,95";
-  if (!parsePacket(kStartupPayload, sizeof(kStartupPayload) - 1, route)) {
-    Serial.println("Fatal: startup route payload is invalid");
-    while (true) {
-      delay(1000);
-    }
-  }
-
+  imuAvailable = initializeImu();
+  startupStartedAtMs = millis();
+  lastReadyFrameAtMs = startupStartedAtMs;
+  lastPhysicsUpdateAtMs = startupStartedAtMs;
   renderFrame();
   initializeBle();
 }
@@ -1007,6 +1146,7 @@ void loop() {
   if (hasPacket) {
     RouteData parsed = {};
     if (parsePacket(packet, packetLength, parsed)) {
+      readyScreen = false;
       if (parsed.arrow[0] != 'F' && parsed.label[0] != '\0' &&
           strcmp(parsed.label, currentPlaceName) != 0) {
         strlcpy(currentPlaceName, parsed.label, sizeof(currentPlaceName));
@@ -1030,5 +1170,12 @@ void loop() {
     shadeOpen = false;
     shadeVisibleUntilMs = 0;
     renderFrame();
+  }
+
+  const uint32_t now = millis();
+  if (readyScreen && now - lastReadyFrameAtMs >= kReadyFrameIntervalMs) {
+    updateIdleMotion();
+    renderFrame();
+    lastReadyFrameAtMs = now;
   }
 }
