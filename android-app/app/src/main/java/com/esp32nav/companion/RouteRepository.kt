@@ -8,6 +8,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Locale
+import kotlin.math.abs
 
 data class GeoPoint(
     val latitude: Double,
@@ -26,7 +27,9 @@ data class RouteStep(
 data class RouteSideRoad(
     val latitude: Double,
     val longitude: Double,
-    val compassBearing: Float
+    val relativeAngle: Float,
+    val compassBearing: Float = relativeAngle,
+    val id: Int = 0
 ) : java.io.Serializable
 
 data class NavigationRoute(
@@ -214,24 +217,32 @@ class RouteRepository(
             if (!latitude.isFinite() || !longitude.isFinite()) continue
 
             val bearings = intersection.optJSONArray("bearings") ?: continue
-            val entries = intersection.optJSONArray("entry") ?: continue
             val incomingIndex = intersection.optInt("in", -1)
             val outgoingIndex = intersection.optInt("out", -1)
+            if (outgoingIndex !in 0 until bearings.length()) continue
+            val outgoingBearing = bearings.optInt(outgoingIndex, -1)
+            if (outgoingBearing !in 0..359) continue
             for (bearingIndex in 0 until bearings.length()) {
                 if (bearingIndex == incomingIndex || bearingIndex == outgoingIndex) {
                     continue
                 }
                 val bearing = bearings.optInt(bearingIndex, -1)
-                val entryValue = entries.opt(bearingIndex)
-                if (bearing !in 0..359 || entryValue !is Boolean) continue
+                if (bearing !in 0..359) continue
+                val relativeAngle = normalizeSignedAngle(bearing - outgoingBearing)
+                if (abs(relativeAngle) < 8f) continue
                 sideRoads += RouteSideRoad(
                     latitude = latitude,
                     longitude = longitude,
-                    compassBearing = bearing.toFloat()
+                    relativeAngle = relativeAngle,
+                    compassBearing = bearing.toFloat(),
+                    id = sideRoads.size
                 )
             }
         }
     }
+
+    private fun normalizeSignedAngle(angle: Int): Float =
+        ((angle + 540) % 360 - 180).toFloat()
 
     private fun shouldIgnoreManeuver(
         type: String,

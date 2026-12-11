@@ -2,6 +2,7 @@
 #include <NimBLEDevice.h>
 #include <Wire.h>
 #include <math.h>
+#include <stdlib.h>
 
 #include "display_config.h"
 
@@ -23,6 +24,8 @@ constexpr uint8_t kImuSensorEnableRegister = 0x08;
 constexpr uint8_t kImuAccelDataRegister = 0x35;
 constexpr uint32_t kReadyFrameIntervalMs = 33;
 constexpr uint32_t kReadyArrowRiseDurationMs = 1600;
+constexpr uint32_t kSlightTurnFlashDurationMs = 1500;
+constexpr uint32_t kSlightTurnFlashIntervalMs = 100;
 constexpr uint8_t kTouchAddress = 0x15;
 constexpr uint8_t kTouchSdaPin = 6;
 constexpr uint8_t kTouchSclPin = 7;
@@ -79,6 +82,11 @@ float dotVelocity = 0.0f;
 uint32_t startupStartedAtMs = 0;
 uint32_t lastReadyFrameAtMs = 0;
 uint32_t lastPhysicsUpdateAtMs = 0;
+uint32_t flashUntilMs = 0;
+uint32_t lastFlashToggleAtMs = 0;
+bool flashBorderOn = false;
+bool flashedOnAppear = false;
+bool flashedAt100m = false;
 char currentPlaceName[kMaxPayloadBytes + 1] = {};
 uint32_t placeBannerVisibleUntilMs = 0;
 bool wasTouching = false;
@@ -271,6 +279,48 @@ bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
   return true;
 }
 
+bool isSlightTurn(const char* arrow) {
+  return strcmp(arrow, "SL") == 0 || strcmp(arrow, "SR") == 0;
+}
+
+float parseDistanceMeters(const char* distance) {
+  char* unit = nullptr;
+  const float value = strtof(distance, &unit);
+  if (unit == distance || value <= 0.0f) return 0.0f;
+  while (*unit == ' ' || *unit == '\t') ++unit;
+  if (strncmp(unit, "km", 2) == 0) return value * 1000.0f;
+  if (*unit == 'm') return value;
+  return 0.0f;
+}
+
+void startSlightTurnFlash(uint32_t now) {
+  flashUntilMs = now + kSlightTurnFlashDurationMs;
+  lastFlashToggleAtMs = now;
+  flashBorderOn = true;
+}
+
+void updateSlightTurnFlash(const RouteData& nextRoute, uint32_t now) {
+  const bool arrowChanged = strcmp(route.arrow, nextRoute.arrow) != 0;
+  const bool nextIsSlightTurn = isSlightTurn(nextRoute.arrow);
+  if (arrowChanged) {
+    flashedOnAppear = false;
+    flashedAt100m = false;
+  }
+
+  if (nextIsSlightTurn && arrowChanged && !flashedOnAppear) {
+    startSlightTurnFlash(now);
+    flashedOnAppear = true;
+  }
+
+  if (nextIsSlightTurn && !flashedAt100m) {
+    const float distanceMeters = parseDistanceMeters(nextRoute.distance);
+    if (distanceMeters > 0.0f && distanceMeters <= 100.0f) {
+      startSlightTurnFlash(now);
+      flashedAt100m = true;
+    }
+  }
+}
+
 void drawSegment(int x0, int y0, int x1, int y1, uint16_t color) {
   frame.drawWideLine(x0, y0, x1, y1, 2.5f, color);
   frame.fillCircle(x0, y0, 3, color);
@@ -332,8 +382,8 @@ void drawSideRoadStubs() {
     for (int segment = 0; segment < 6; ++segment) {
       const float startFraction = segment / 5.0f;
       const float endFraction = (segment + 1) / 6.0f;
-      const float endX = stub.x + dx * 44.0f * endFraction;
-      const float endY = stub.y + dy * 44.0f * endFraction;
+      const float endX = stub.x + dx * 53.0f * endFraction;
+      const float endY = stub.y + dy * 53.0f * endFraction;
       const float red = 110.0f + (15.0f - 110.0f) * startFraction;
       const float green = 115.0f + (16.0f - 115.0f) * startFraction;
       const float blue = 125.0f + (18.0f - 125.0f) * startFraction;
@@ -756,6 +806,14 @@ void drawBrightnessShade() {
   frame.setTextDatum(TL_DATUM);
 }
 
+void drawSlightTurnFlashBorder() {
+  if (!flashBorderOn) return;
+  const uint16_t red = frame.color565(255, 25, 25);
+  for (int radius = 116; radius <= 120; ++radius) {
+    frame.drawCircle(120, 120, radius, red);
+  }
+}
+
 void renderFrame() {
   frame.fillScreen(0x0000);
   frame.setClipRect(0, 0, 240, 240);
@@ -786,7 +844,21 @@ void renderFrame() {
   }
 
   drawBrightnessShade();
+  drawSlightTurnFlashBorder();
   frame.pushSprite(0, 0);
+}
+
+void updateSlightTurnFlashAnimation(uint32_t now) {
+  if (static_cast<int32_t>(flashUntilMs - now) > 0) {
+    if (now - lastFlashToggleAtMs >= kSlightTurnFlashIntervalMs) {
+      lastFlashToggleAtMs = now;
+      flashBorderOn = !flashBorderOn;
+      renderFrame();
+    }
+  } else if (flashBorderOn) {
+    flashBorderOn = false;
+    renderFrame();
+  }
 }
 
 class RouteCharacteristicCallbacks : public NimBLECharacteristicCallbacks {
@@ -1150,6 +1222,7 @@ void loop() {
   if (hasPacket) {
     RouteData parsed = {};
     if (parsePacket(packet, packetLength, parsed)) {
+      updateSlightTurnFlash(parsed, millis());
       readyScreen = false;
       if (parsed.arrow[0] != 'F' && parsed.label[0] != '\0' &&
           strcmp(parsed.label, currentPlaceName) != 0) {
@@ -1177,6 +1250,7 @@ void loop() {
   }
 
   const uint32_t now = millis();
+  updateSlightTurnFlashAnimation(now);
   if (readyScreen && now - lastReadyFrameAtMs >= kReadyFrameIntervalMs) {
     updateIdleMotion();
     renderFrame();

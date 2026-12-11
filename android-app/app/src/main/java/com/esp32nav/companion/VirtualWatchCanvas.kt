@@ -201,8 +201,8 @@ private fun DrawScope.drawSideRoadStub(stub: ScreenSideRoadStub) {
     val radians = Math.toRadians(stub.angle.toDouble())
     val start = Offset(stub.x.toFloat(), stub.y.toFloat())
     val end = Offset(
-        stub.x + kotlin.math.sin(radians).toFloat() * 44f,
-        stub.y - kotlin.math.cos(radians).toFloat() * 44f
+        stub.x + kotlin.math.sin(radians).toFloat() * 53f,
+        stub.y - kotlin.math.cos(radians).toFloat() * 53f
     )
     drawLine(
         brush = Brush.linearGradient(

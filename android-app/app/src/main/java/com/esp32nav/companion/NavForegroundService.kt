@@ -221,10 +221,12 @@ class NavForegroundService : Service() {
     private suspend fun sendLatestPayload() {
         val sample = latestSample ?: return
         val route = activeRoute ?: return
-        val destinationPoint = route.points.lastOrNull()
-        val arrived = destinationPoint?.let {
-            NavProjection.distanceMetersBetween(sample.location, it) <= ARRIVAL_RADIUS_METERS
-        } == true
+        val remainingRouteMeters = NavProjection.remainingRouteDistanceMeters(
+            sample.location,
+            route,
+            routeMatcher
+        )
+        val arrived = remainingRouteMeters <= ARRIVAL_RADIUS_METERS
         val arrivalLabel = if (arrived) destinationName else null
         val label = if (arrivalLabel == null) {
             currentPlaceName.takeIf {
@@ -239,7 +241,7 @@ class NavForegroundService : Service() {
             route,
             routeMatcher,
             label = label,
-            arrivalLabel = arrivalLabel
+            arrivalLabel = arrivalLabel,
         )
         val sent = try {
             bleClient.sendPayload(packet)
@@ -361,6 +363,6 @@ class NavForegroundService : Service() {
         private const val OFF_ROUTE_DISTANCE_METERS = 45.0
         private const val OFF_ROUTE_DURATION_MILLIS = 3_000L
         private const val REROUTE_COOLDOWN_MILLIS = 10_000L
-        private const val ARRIVAL_RADIUS_METERS = 25.0
+        private const val ARRIVAL_RADIUS_METERS = 20.0
     }
 }

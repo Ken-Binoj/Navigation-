@@ -99,7 +99,101 @@ class NavProjectionTest {
     }
 
     @Test
-    fun shallowForkStubIsNudgedOutwardAndAlignedStubIsDropped() {
+    fun sideRoadAngleUsesWorldBearingAndClampsOnlyAcrossRoad() {
+        val route = NavigationRoute(
+            points = listOf(GeoPoint(0.0, 0.0), eastPoint(500.0)),
+            steps = emptyList(),
+            sideRoads = listOf(
+                RouteSideRoad(
+                    latitude = 0.0,
+                    longitude = eastPoint(100.0).longitude,
+                    relativeAngle = 10f,
+                    compassBearing = 85f
+                )
+            )
+        )
+
+        val stubs = NavProjection.projectSideRoadStubs(
+            currentLocation = GeoPoint(0.0, 0.0),
+            bearingDegrees = 0f,
+            route = route
+        )
+
+        assertEquals(listOf(102), stubs.map(ScreenSideRoadStub::angle))
+    }
+
+    @Test
+    fun payloadSmootherGlidesStubPositionAndAngleBetweenFrames() {
+        val junction = northPoint(100.0)
+        val route = NavigationRoute(
+            points = listOf(northPoint(0.0), northPoint(500.0)),
+            steps = emptyList(),
+            sideRoads = listOf(
+                RouteSideRoad(
+                    latitude = junction.latitude,
+                    longitude = junction.longitude,
+                    relativeAngle = 30f,
+                    compassBearing = 30f,
+                    id = 7
+                )
+            )
+        )
+        val smoother = NavProjection.RoutePayloadSmoother()
+
+        val firstAngle = stubAngle(
+            smoother.buildPayload(northPoint(0.0), 0f, route)
+        )
+        val secondAngle = stubAngle(
+            smoother.buildPayload(northPoint(0.0), 20f, route)
+        )
+        assertEquals(30, firstAngle)
+        assertEquals(26, secondAngle)
+
+        val positionSmoother = NavProjection.RoutePayloadSmoother()
+        val firstY = stubY(positionSmoother.buildPayload(northPoint(0.0), 0f, route))
+        val secondY = stubY(positionSmoother.buildPayload(northPoint(10.0), 0f, route))
+        assertTrue(kotlin.math.abs(secondY - firstY) <= 2)
+    }
+
+    @Test
+    fun payloadSmootherClearsStubStateWhenRouteChanges() {
+        val junction = northPoint(100.0)
+        val firstRoute = NavigationRoute(
+            points = listOf(northPoint(0.0), northPoint(500.0)),
+            steps = emptyList(),
+            sideRoads = listOf(
+                RouteSideRoad(
+                    junction.latitude,
+                    junction.longitude,
+                    relativeAngle = 30f,
+                    compassBearing = 30f,
+                    id = 0
+                )
+            )
+        )
+        val secondRoute = firstRoute.copy(
+            sideRoads = listOf(
+                RouteSideRoad(
+                    junction.latitude,
+                    junction.longitude,
+                    relativeAngle = -160f,
+                    compassBearing = 200f,
+                    id = 0
+                )
+            )
+        )
+        val smoother = NavProjection.RoutePayloadSmoother()
+
+        smoother.buildPayload(northPoint(0.0), 0f, firstRoute)
+        val angleAfterRouteChange = stubAngle(
+            smoother.buildPayload(northPoint(0.0), 0f, secondRoute)
+        )
+
+        assertEquals(200, angleAfterRouteChange)
+    }
+
+    @Test
+    fun shallowForkStubsKeepTheirTrueRelativeAngles() {
         val junction = northPoint(100.0)
         val route = NavigationRoute(
             points = listOf(northPoint(0.0), northPoint(500.0)),
@@ -112,8 +206,14 @@ class NavProjectionTest {
 
         val stubs = NavProjection.projectSideRoadStubs(northPoint(0.0), 0f, route)
 
-        assertEquals(listOf(29), stubs.map(ScreenSideRoadStub::angle))
+        assertEquals(listOf(15), stubs.map(ScreenSideRoadStub::angle))
     }
+
+    private fun stubAngle(payload: String): Int =
+        payload.split('|', limit = 5)[4].substringAfterLast(',').toInt()
+
+    private fun stubY(payload: String): Int =
+        payload.split('|', limit = 5)[4].substringBefore(';').split(',')[1].toInt()
 
     @Test
     fun slightManeuverModifiersHaveDistinctArrowCodes() {
@@ -453,6 +553,127 @@ class NavProjectionTest {
         assertEquals(0, matcher.lastMatchedRouteIndex)
     }
 
+    @Test
+    fun routeMatcherNeverMovesItsStoredProgressBackward() {
+        val points = (0..30).map { northPoint(it * 10.0) }
+        val route = NavigationRoute(points, emptyList())
+        val matcher = NavProjection.RouteProgressMatcher()
+
+        matcher.match(northPoint(100.0), route)
+        val firstMatchedIndex = matcher.lastMatchedRouteIndex
+        matcher.match(northPoint(90.0), route)
+
+        assertEquals(100.0, matcher.lastMatchedRouteDistanceMeters, 0.5)
+        assertEquals(firstMatchedIndex, matcher.lastMatchedRouteIndex)
+    }
+
+    @Test
+    fun routeMatcherPrefersTheNearbyOutboundLegOverAParallelReturnLeg() {
+        val points = listOf(
+            routePoint(0.0, 0.0),
+            routePoint(100.0, 0.0),
+            routePoint(200.0, 0.0),
+            routePoint(200.0, 10.0),
+            routePoint(100.0, 10.0),
+            routePoint(0.0, 10.0)
+        )
+        val matcher = NavProjection.RouteProgressMatcher()
+        val route = NavigationRoute(points, emptyList())
+
+        assertEquals(0, matcher.match(points.first(), route)?.routeIndex)
+        val match = matcher.match(routePoint(150.0, 10.0), route)
+
+        assertEquals(0, match?.routeIndex)
+        assertEquals(100.0, matcher.lastMatchedRouteDistanceMeters, 1.0)
+    }
+
+    @Test
+    fun remainingRouteDistanceFollowsThePolylineInsteadOfTheDirectLine() {
+        val route = NavigationRoute(
+            points = listOf(
+                routePoint(0.0, 0.0),
+                routePoint(100.0, 0.0),
+                routePoint(100.0, 100.0),
+                routePoint(0.0, 100.0)
+            ),
+            steps = emptyList()
+        )
+
+        val remaining = NavProjection.remainingRouteDistanceMeters(
+            currentLocation = routePoint(50.0, 0.0),
+            route = route
+        )
+        val directDistance = NavProjection.distanceMetersBetween(
+            routePoint(50.0, 0.0),
+            route.points.last()
+        )
+
+        assertEquals(250.0, remaining, 1.0)
+        assertTrue(directDistance < remaining)
+    }
+
+    @Test
+    fun exactSimulationProgressDoesNotSnapToTheNearbyReturnLeg() {
+        val route = NavigationRoute(
+            points = listOf(
+                routePoint(0.0, 0.0),
+                routePoint(100.0, 0.0),
+                routePoint(100.0, 20.0),
+                routePoint(0.0, 20.0),
+                routePoint(0.0, 5.0)
+            ),
+            steps = emptyList()
+        )
+        val matcher = NavProjection.RouteProgressMatcher()
+        matcher.match(route.points[1], route)
+        matcher.match(route.points[2], route)
+        matcher.match(route.points[3], route)
+        assertTrue(matcher.lastMatchedRouteDistanceMeters > 200.0)
+
+        val instruction = NavProjection.upcomingInstruction(
+            currentLocation = route.points.first(),
+            route = route,
+            matcher = matcher,
+            routeProgressMeters = NavProjection.routeProgressMetersAtProgress(route, 0f)
+        )
+
+        assertEquals("S", instruction.arrow)
+        assertTrue(
+            NavProjection.remainingRouteDistanceMetersAtProgress(route, 0f) > 25.0
+        )
+    }
+
+    @Test
+    fun simulationArrivalRequiresAtLeast999PercentExactProgress() {
+        val route = NavigationRoute(
+            points = listOf(
+                routePoint(0.0, 0.0),
+                routePoint(100.0, 0.0),
+                routePoint(100.0, 100.0),
+                routePoint(0.0, 100.0)
+            ),
+            steps = emptyList()
+        )
+        val matcher = NavProjection.RouteProgressMatcher()
+        matcher.match(route.points.last(), route)
+
+        val beforeEnd = NavProjection.upcomingInstruction(
+            route.points.first(),
+            route,
+            matcher,
+            NavProjection.routeProgressMetersAtProgress(route, 0.998f)
+        )
+        val atEnd = NavProjection.upcomingInstruction(
+            route.points.first(),
+            route,
+            matcher,
+            NavProjection.routeProgressMetersAtProgress(route, 0.999f)
+        )
+
+        assertEquals("S", beforeEnd.arrow)
+        assertEquals("F", atEnd.arrow)
+    }
+
     private fun payloadPoints(payload: String): List<PixelPoint> =
         payload.split('|', limit = 4)[2].split(';').map { encoded ->
             val (x, y) = encoded.split(',').map(String::toInt)
@@ -464,6 +685,12 @@ class NavProjectionTest {
 
     private fun eastPoint(distanceMeters: Double): GeoPoint =
         GeoPoint(0.0, Math.toDegrees(distanceMeters / 6_371_000.0))
+
+    private fun routePoint(northMeters: Double, eastMeters: Double): GeoPoint =
+        GeoPoint(
+            Math.toDegrees(northMeters / 6_371_000.0),
+            Math.toDegrees(eastMeters / 6_371_000.0)
+        )
 
     private fun pixelDistance(first: PixelPoint, second: PixelPoint): Double =
         kotlin.math.hypot(

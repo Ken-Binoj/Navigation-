@@ -139,6 +139,7 @@ private fun NavigationScreen() {
     var routeLoaded by remember { mutableStateOf(false) }
     var selectedRouteIndex by remember { mutableIntStateOf(0) }
     var progress by remember { mutableFloatStateOf(0f) }
+    var isAutoRunning by remember { mutableStateOf(false) }
     var liveGpsMode by remember { mutableStateOf(false) }
     var liveSample by remember { mutableStateOf<SimulationSample?>(null) }
     var locationMessage by remember { mutableStateOf("Simulator ready") }
@@ -240,6 +241,7 @@ private fun NavigationScreen() {
 
     fun startTrip() {
         val destination = sharedDestination ?: return
+        isAutoRunning = false
         withPermissions(tripPermissions()) {
             withBluetoothEnabled {
                 withNotificationPermission {
@@ -282,6 +284,7 @@ private fun NavigationScreen() {
     }
 
     fun startSimulation() {
+        isAutoRunning = false
         tripActive = false
         liveGpsMode = false
         liveSample = null
@@ -307,6 +310,7 @@ private fun NavigationScreen() {
     }
 
     fun cancelRouteSelection() {
+        isAutoRunning = false
         routeLoaded = false
         sharedRouteAvailable = false
         sharedDestination = null
@@ -632,7 +636,30 @@ private fun NavigationScreen() {
     val simulationSample = remember(route, progress) {
         NavProjection.positionAtProgress(route.points, progress)
     }
+    val simulationRouteProgressMeters = if (liveGpsMode) {
+        null
+    } else {
+        NavProjection.routeProgressMetersAtProgress(route, progress)
+    }
     val activeSample = if (liveGpsMode) liveSample ?: simulationSample else simulationSample
+    LaunchedEffect(isAutoRunning, route) {
+        if (!isAutoRunning) return@LaunchedEffect
+        val totalDistanceMeters = NavProjection.routeDistanceMeters(route).toFloat()
+        if (!totalDistanceMeters.isFinite() || totalDistanceMeters <= 0f) {
+            isAutoRunning = false
+            return@LaunchedEffect
+        }
+
+        var simulatedProgress = progress
+        while (simulatedProgress < 1f) {
+            kotlinx.coroutines.delay(50L)
+            simulatedProgress = (
+                simulatedProgress + (25.0f * 0.05f) / totalDistanceMeters
+                ).coerceAtMost(1f)
+            progress = simulatedProgress
+        }
+        isAutoRunning = false
+    }
     LaunchedEffect(placeNameResolver) {
         while (true) {
             val location = if (liveGpsMode) {
@@ -649,11 +676,12 @@ private fun NavigationScreen() {
             kotlinx.coroutines.delay(1_000L)
         }
     }
-    val destinationPoint = route.points.lastOrNull()
     val arrived = if (liveGpsMode) {
-        destinationPoint?.let {
-            NavProjection.distanceMetersBetween(activeSample.location, it) <= ARRIVAL_RADIUS_METERS
-        } == true
+        NavProjection.remainingRouteDistanceMeters(
+            activeSample.location,
+            route,
+            routeMatcher
+        ) <= ARRIVAL_RADIUS_METERS
     } else {
         progress >= SIMULATION_ARRIVAL_PROGRESS
     }
@@ -696,7 +724,8 @@ private fun NavigationScreen() {
         routeMatcher,
         currentPlaceName,
         lastSentPlaceName,
-        arrivalLabel
+        arrivalLabel,
+        simulationRouteProgressMeters
     ) {
         routeSmoother.buildPayload(
             activeSample.location,
@@ -704,7 +733,8 @@ private fun NavigationScreen() {
             route,
             routeMatcher,
             label = packetLabel,
-            arrivalLabel = arrivalLabel
+            arrivalLabel = arrivalLabel,
+            routeProgressMeters = simulationRouteProgressMeters
         )
     }
     val payload = if (tripActive) servicePayload ?: computedPayload else computedPayload
@@ -712,10 +742,16 @@ private fun NavigationScreen() {
         ?: NavProjection.desiredLookaheadRadiusMeters(
             activeSample.location,
             route,
-            routeMatcher
+            routeMatcher,
+            simulationRouteProgressMeters
         )
     val nextTurnMeters =
-        NavProjection.distanceToNextTurnMeters(activeSample.location, route, routeMatcher)
+        NavProjection.distanceToNextTurnMeters(
+            activeSample.location,
+            route,
+            routeMatcher,
+            simulationRouteProgressMeters
+        )
     val latestPayload = rememberUpdatedState(payload)
     val showingRouteSelection =
         sharedRouteAvailable && sharedDestination != null && !tripActive
@@ -868,6 +904,7 @@ private fun NavigationScreen() {
                         )
                         Button(
                             onClick = {
+                                isAutoRunning = false
                                 tripActive = false
                                 liveGpsMode = false
                                 liveSample = null
@@ -941,6 +978,12 @@ private fun NavigationScreen() {
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp
                     )
+                    Text(
+                        text = "Build #11",
+                        color = Color(0xFF657181),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp
+                    )
                 }
             }
 
@@ -976,11 +1019,34 @@ private fun NavigationScreen() {
                 )
                 Slider(
                     value = progress,
-                    onValueChange = { progress = it },
+                    onValueChange = {
+                        isAutoRunning = false
+                        progress = it
+                    },
                     valueRange = 0f..1f,
                     enabled = !liveGpsMode,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (!liveGpsMode && !tripActive) {
+                    Button(
+                        onClick = {
+                            if (isAutoRunning) {
+                                isAutoRunning = false
+                            } else {
+                                if (progress >= 0.99f) {
+                                    progress = 0f
+                                    routeMatcher.reset()
+                                }
+                                isAutoRunning = true
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                    ) {
+                        Text(if (isAutoRunning) "Pause" else "Auto Run (90 km/h)")
+                    }
+                }
                 Text(
                     text = if (liveGpsMode) locationMessage else "Virtual GPS · $locationMessage",
                     modifier = Modifier.fillMaxWidth(),
@@ -995,6 +1061,7 @@ private fun NavigationScreen() {
                 ) {
                     Button(
                         onClick = {
+                            isAutoRunning = false
                             if (liveGpsMode) {
                                 liveGpsMode = false
                                 liveSample = null
@@ -1201,8 +1268,8 @@ private fun formatRouteDistance(distanceMeters: Double): String =
 private const val OFF_ROUTE_DISTANCE_METERS = 45.0
 private const val OFF_ROUTE_DURATION_MILLIS = 3_000L
 private const val REROUTE_COOLDOWN_MILLIS = 10_000L
-private const val ARRIVAL_RADIUS_METERS = 25.0
-private const val SIMULATION_ARRIVAL_PROGRESS = 0.99f
+private const val ARRIVAL_RADIUS_METERS = 20.0
+private const val SIMULATION_ARRIVAL_PROGRESS = 0.999f
 private const val MAX_GEOCODE_ACCURACY_METERS = 60f
 private const val MAX_GEOCODE_LOCATION_AGE_NANOS = 15_000_000_000L
 

@@ -66,7 +66,10 @@ class RouteRepositoryTest {
         val route = repository.fetchDrivingRoute(START, DESTINATION).route
 
         assertEquals(
-            listOf(RouteSideRoad(40.0, -73.0, 200f)),
+            listOf(
+                RouteSideRoad(40.0, -73.0, -60f, compassBearing = 40f, id = 0),
+                RouteSideRoad(40.0, -73.0, 100f, compassBearing = 200f, id = 1)
+            ),
             route.sideRoads
         )
     }
@@ -92,6 +95,14 @@ class RouteRepositoryTest {
             route.steps
                 .filter { it.type == "off ramp" || it.type == "fork" }
                 .map(RouteStep::routePointIndex)
+        )
+        assertEquals(
+            listOf(90f, -180f),
+            route.sideRoads.map(RouteSideRoad::relativeAngle)
+        )
+        assertEquals(
+            listOf(0, 1),
+            route.sideRoads.map(RouteSideRoad::id)
         )
         assertEquals(
             listOf(180f, 270f),
@@ -165,7 +176,7 @@ class RouteRepositoryTest {
         private const val ALTERNATIVE_ROUTES_JSON =
             """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.9995,40.0005],[-72.999,40.001]]},"legs":[{"steps":[{"maneuver":{"type":"depart","modifier":"straight","location":[-73,40]},"distance":0},{"maneuver":{"type":"continue","modifier":"straight","location":[-72.9998,40.0002]},"distance":20},{"maneuver":{"type":"continue","modifier":"uturn","location":[-72.9997,40.0003]},"distance":10},{"maneuver":{"type":"turn","modifier":"slight left","bearing_before":0,"bearing_after":20,"location":[-72.9996,40.0004]},"distance":10},{"maneuver":{"type":"turn","modifier":"slight right","bearing_before":0,"bearing_after":40,"location":[-72.9995,40.0005]},"distance":20},{"maneuver":{"type":"arrive","location":[-72.999,40.001]},"distance":40}]}]},{"distance":180,"duration":70,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"steps":[]}]}]}"""
         private const val SIDE_ROADS_JSON =
-            """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"steps":[{"maneuver":{"type":"depart","location":[-73,40]},"distance":0,"intersections":[{"location":[-73,40],"bearings":[10,100,200],"entry":[true,true,true],"in":0,"out":1}]}]}]}]}"""
+            """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"steps":[{"maneuver":{"type":"depart","location":[-73,40]},"distance":0,"intersections":[{"location":[-73,40],"bearings":[10,100,104,40,200],"entry":[true,true,true,true,true],"in":0,"out":1}]}]}]}]}"""
         private const val ROUTE_SUMMARIES_JSON =
             """{"code":"Ok","routes":[{"distance":100,"duration":50,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"summary":"NH 544","steps":[]}]},{"distance":120,"duration":60,"geometry":{"coordinates":[[-73,40],[-72.999,40.001]]},"legs":[{"summary":"","steps":[]}]}]}"""
         private const val OFF_RAMP_FORK_JSON =

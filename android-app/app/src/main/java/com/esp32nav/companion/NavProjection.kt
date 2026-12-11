@@ -8,6 +8,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sign
 import kotlin.math.sqrt
 import java.util.Locale
 
@@ -25,7 +26,8 @@ data class ScreenSideRoadStub(
     val x: Int,
     val y: Int,
     val angle: Int,
-    val distanceMeters: Double
+    val distanceMeters: Double,
+    val id: Int = 0
 )
 
 data class SimulationSample(
@@ -53,12 +55,17 @@ object NavProjection {
     private const val MAX_PACKET_BYTES = 320
     private const val MAX_LABEL_CHARACTERS = 24
     private const val MAX_SIDE_ROAD_STUBS = 6
+    private const val STUB_POSITION_ALPHA = 0.45
+    private const val STUB_ANGLE_ALPHA = 0.20f
+    private const val MACRO_TANGENT_HALF_SPAN_PIXELS = 15.0
     private const val SIMPLIFICATION_TOLERANCE_PIXELS = 1.5
     private const val ROUTE_SMOOTHING_ALPHA = 0.24
     private const val ROUTE_RESET_DISTANCE_PIXELS = 80.0
-    private const val ROUTE_MATCH_BACKTRACK_WINDOW = 2
-    private const val ROUTE_MATCH_FORWARD_WINDOW = 25
+    private const val ROUTE_MATCH_BACKTRACK_METERS = 15.0
+    private const val ROUTE_MATCH_FORWARD_METERS = 100.0
     private const val ROUTE_MATCH_FALLBACK_DISTANCE_METERS = 60.0
+    private const val ARRIVAL_REMAINING_METERS = 20.0
+    private const val SIMULATION_ARRIVAL_PROGRESS = 0.999
 
     data class RouteMatch(
         val routeIndex: Int,
@@ -68,31 +75,81 @@ object NavProjection {
         val segmentBearingDegrees: Float
     )
 
+    private data class StubCandidate(
+        val id: Int,
+        val x: Double,
+        val y: Double,
+        val angle: Float,
+        val distanceMeters: Double
+    )
+
+    private data class SmoothedStub(
+        val x: Double,
+        val y: Double,
+        val angle: Float
+    )
+
     class RouteProgressMatcher {
         var lastMatchedRouteIndex: Int = 0
             private set
+        var lastMatchedRouteDistanceMeters: Double = 0.0
+            private set
 
         fun match(currentLocation: GeoPoint, route: NavigationRoute): RouteMatch? {
+            if (route.points.size < 2) return null
+            val cumulativeDistances = cumulativeRouteDistances(route.points)
             val match = findRouteMatch(
                 currentLocation,
                 route.points,
-                (lastMatchedRouteIndex - ROUTE_MATCH_BACKTRACK_WINDOW).coerceAtLeast(0),
-                lastMatchedRouteIndex + ROUTE_MATCH_FORWARD_WINDOW
+                cumulativeDistances,
+                (lastMatchedRouteDistanceMeters - ROUTE_MATCH_BACKTRACK_METERS)
+                    .coerceAtLeast(0.0),
+                min(
+                    cumulativeDistances.last(),
+                    lastMatchedRouteDistanceMeters + ROUTE_MATCH_FORWARD_METERS
+                )
             )
             val selected = if (
-                match == null ||
+                match != null &&
                 match.perpendicularDistanceMeters > ROUTE_MATCH_FALLBACK_DISTANCE_METERS
             ) {
                 findRouteMatch(currentLocation, route.points, 0, route.points.lastIndex)
             } else {
                 match
             }
-            if (selected != null) lastMatchedRouteIndex = selected.routeIndex
-            return selected
+            if (selected != null) {
+                val candidateDistance =
+                    cumulativeDistances[selected.routeIndex] +
+                        (cumulativeDistances[selected.routeIndex + 1] -
+                            cumulativeDistances[selected.routeIndex]) *
+                        selected.segmentFraction
+                lastMatchedRouteDistanceMeters =
+                    max(lastMatchedRouteDistanceMeters, candidateDistance)
+                val progress = routeProgressAtDistance(
+                    route.points,
+                    cumulativeDistances,
+                    lastMatchedRouteDistanceMeters,
+                    lastMatchedRouteIndex
+                )
+                lastMatchedRouteIndex = progress.segmentIndex
+                return RouteMatch(
+                    routeIndex = progress.segmentIndex,
+                    segmentFraction = progress.segmentFraction,
+                    closestPoint = progress.closestPoint,
+                    perpendicularDistanceMeters =
+                        distanceMeters(currentLocation, progress.closestPoint),
+                    segmentBearingDegrees = bearingBetween(
+                        progress.closestPoint,
+                        route.points[progress.segmentIndex + 1]
+                    ).toFloat()
+                )
+            }
+            return null
         }
 
         fun reset() {
             lastMatchedRouteIndex = 0
+            lastMatchedRouteDistanceMeters = 0.0
         }
     }
 
@@ -102,7 +159,8 @@ object NavProjection {
         route: NavigationRoute,
         matcher: RouteProgressMatcher? = null,
         label: String = "",
-        arrivalLabel: String? = null
+        arrivalLabel: String? = null,
+        routeProgressMeters: Double? = null
     ): String {
         if (arrivalLabel != null) {
             return encodePayload(
@@ -112,14 +170,33 @@ object NavProjection {
                 emptyList()
             )
         }
-        val instruction = upcomingInstruction(currentLocation, route, matcher)
-        val points = projectRoute(currentLocation, bearingDegrees, route, matcher)
+        val instruction = upcomingInstruction(
+            currentLocation,
+            route,
+            matcher,
+            routeProgressMeters
+        )
+        val lookaheadMeters = desiredLookaheadRadiusMeters(
+            currentLocation,
+            route,
+            matcher,
+            routeProgressMeters
+        )
+        val points = projectRoute(
+            currentLocation,
+            bearingDegrees,
+            route,
+            lookaheadMeters,
+            matcher,
+            routeProgressMeters
+        ).points
         val stubs = projectSideRoadStubs(
             currentLocation,
             bearingDegrees,
             route,
-            desiredLookaheadRadiusMeters(currentLocation, route, matcher),
-            points
+            lookaheadMeters,
+            points,
+            routeProgressMeters
         )
         return encodePayload(instruction, points, label, stubs)
     }
@@ -127,6 +204,8 @@ object NavProjection {
     class RoutePayloadSmoother {
         private var previousPoints: List<PixelPoint>? = null
         private var smoothedLookaheadMeters: Double? = null
+        private var stubRoute: NavigationRoute? = null
+        private val smoothedStubState: MutableMap<Int, SmoothedStub> = mutableMapOf()
         val currentLookaheadMeters: Double?
             get() = smoothedLookaheadMeters
 
@@ -136,8 +215,13 @@ object NavProjection {
             route: NavigationRoute,
             matcher: RouteProgressMatcher? = null,
             label: String = "",
-            arrivalLabel: String? = null
+            arrivalLabel: String? = null,
+            routeProgressMeters: Double? = null
         ): String {
+            if (stubRoute !== route) {
+                smoothedStubState.clear()
+                stubRoute = route
+            }
             if (arrivalLabel != null) {
                 previousPoints = emptyList()
                 return encodePayload(
@@ -147,9 +231,18 @@ object NavProjection {
                     emptyList()
                 )
             }
-            val instruction = upcomingInstruction(currentLocation, route, matcher)
-            val targetLookahead =
-                desiredLookaheadRadiusMeters(currentLocation, route, matcher)
+            val instruction = upcomingInstruction(
+                currentLocation,
+                route,
+                matcher,
+                routeProgressMeters
+            )
+            val targetLookahead = desiredLookaheadRadiusMeters(
+                currentLocation,
+                route,
+                matcher,
+                routeProgressMeters
+            )
             val previousLookahead = smoothedLookaheadMeters
             val currentLookahead = if (previousLookahead == null) {
                 targetLookahead
@@ -164,7 +257,8 @@ object NavProjection {
                 bearingDegrees,
                 route,
                 currentLookahead,
-                matcher
+                matcher,
+                routeProgressMeters
             )
             val stablePoints = stabilizeProjectedPoints(previousPoints, projected)
             previousPoints = stablePoints
@@ -173,7 +267,9 @@ object NavProjection {
                 bearingDegrees,
                 route,
                 currentLookahead,
-                stablePoints
+                stablePoints,
+                routeProgressMeters,
+                smoothedStubState
             )
             return encodePayload(instruction, stablePoints, label, stubs)
         }
@@ -335,17 +431,25 @@ object NavProjection {
     fun upcomingInstruction(
         currentLocation: GeoPoint,
         route: NavigationRoute,
-        matcher: RouteProgressMatcher? = null
+        matcher: RouteProgressMatcher? = null,
+        routeProgressMeters: Double? = null
     ): NavigationInstruction {
-        if (route.points.isEmpty()) return NavigationInstruction("F", "0 m")
+        if (route.points.isEmpty()) return NavigationInstruction("S", "--")
 
-        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        val progress = closestRouteProgress(
+            currentLocation,
+            route.points,
+            matcher,
+            routeProgressMeters
+        )
         val upcoming = route.steps.firstOrNull {
             it.type != "depart" && it.routePointIndex > progress.segmentIndex
         }
         val distanceToEnd = remainingDistance(progress, route.points, route.points.lastIndex)
         if (upcoming == null) {
-            return if (distanceToEnd <= 25.0) {
+            return if (
+                hasReachedRouteEnd(route, distanceToEnd, routeProgressMeters)
+            ) {
                 NavigationInstruction("F", "0 m")
             } else {
                 NavigationInstruction("S", formatDistance(distanceToEnd))
@@ -355,10 +459,12 @@ object NavProjection {
         val distanceToManeuver =
             remainingDistance(progress, route.points, upcoming.routePointIndex)
         if (upcoming.type == "arrive") {
-            return if (distanceToManeuver <= 25.0) {
+            return if (
+                hasReachedRouteEnd(route, distanceToEnd, routeProgressMeters)
+            ) {
                 NavigationInstruction("F", "0 m")
             } else {
-                NavigationInstruction("S", formatDistance(distanceToManeuver))
+                NavigationInstruction("S", formatDistance(distanceToEnd))
             }
         }
         return NavigationInstruction(
@@ -367,31 +473,64 @@ object NavProjection {
         )
     }
 
+    private fun hasReachedRouteEnd(
+        route: NavigationRoute,
+        remainingRouteMeters: Double,
+        routeProgressMeters: Double?
+    ): Boolean {
+        if (routeProgressMeters != null) {
+            val totalRouteMeters = route.points.zipWithNext(::distanceMeters).sum()
+            return totalRouteMeters > 0.0 &&
+                routeProgressMeters >= totalRouteMeters * SIMULATION_ARRIVAL_PROGRESS
+        }
+        return remainingRouteMeters <= ARRIVAL_REMAINING_METERS
+    }
+
     fun projectRoute(
         currentLocation: GeoPoint,
         bearingDegrees: Float,
         route: NavigationRoute,
-        matcher: RouteProgressMatcher? = null
+        matcher: RouteProgressMatcher? = null,
+        routeProgressMeters: Double? = null
     ): List<PixelPoint> =
         projectRoute(
             currentLocation,
             bearingDegrees,
             route,
-            desiredLookaheadRadiusMeters(currentLocation, route, matcher),
-            matcher
+            desiredLookaheadRadiusMeters(
+                currentLocation,
+                route,
+                matcher,
+                routeProgressMeters
+            ),
+            matcher,
+            routeProgressMeters
         ).points
 
     fun projectSideRoadStubs(
         currentLocation: GeoPoint,
         bearingDegrees: Float,
         route: NavigationRoute,
-        matcher: RouteProgressMatcher? = null
+        matcher: RouteProgressMatcher? = null,
+        routeProgressMeters: Double? = null
     ): List<ScreenSideRoadStub> = projectSideRoadStubs(
         currentLocation,
         bearingDegrees,
         route,
-        desiredLookaheadRadiusMeters(currentLocation, route, matcher),
-        projectRoute(currentLocation, bearingDegrees, route, matcher)
+        desiredLookaheadRadiusMeters(
+            currentLocation,
+            route,
+            matcher,
+            routeProgressMeters
+        ),
+        projectRoute(
+            currentLocation,
+            bearingDegrees,
+            route,
+            matcher,
+            routeProgressMeters
+        ),
+        routeProgressMeters
     )
 
     private fun projectSideRoadStubs(
@@ -399,7 +538,9 @@ object NavProjection {
         bearingDegrees: Float,
         route: NavigationRoute,
         lookaheadRadiusMeters: Double,
-        renderedRoutePoints: List<PixelPoint>
+        renderedRoutePoints: List<PixelPoint>,
+        routeProgressMeters: Double? = null,
+        smoothedStubState: MutableMap<Int, SmoothedStub>? = null
     ): List<ScreenSideRoadStub> {
         if (route.sideRoads.isEmpty()) return emptyList()
         val renderedCurve = sampleRoundedRouteCurve(renderedRoutePoints)
@@ -409,7 +550,7 @@ object NavProjection {
         val bearingRadians = Math.toRadians(bearingDegrees.toDouble())
         val candidates = route.sideRoads.mapNotNull { sideRoad ->
             if (!sideRoad.latitude.isFinite() || !sideRoad.longitude.isFinite() ||
-                !sideRoad.compassBearing.isFinite()
+                !sideRoad.relativeAngle.isFinite() || !sideRoad.compassBearing.isFinite()
             ) {
                 return@mapNotNull null
             }
@@ -426,42 +567,92 @@ object NavProjection {
                 ScreenCoordinate(projectedX, projectedY),
                 renderedCurve
             ) ?: return@mapNotNull null
-            if (hypot(projectedX - snapped.point.x, projectedY - snapped.point.y) > 28.0) {
+            if (hypot(projectedX - snapped.point.x, projectedY - snapped.point.y) > 45.0) {
                 return@mapNotNull null
             }
-            val x = snapped.point.x.roundToInt()
-            val y = snapped.point.y.roundToInt()
-            val projectedAngle = normalizeBearing(sideRoad.compassBearing - bearingDegrees)
-            val angleDifference = signedAngleDifference(projectedAngle, snapped.routeAngle)
-            if (abs(angleDifference) < 6f) return@mapNotNull null
-            val screenAngle = if (abs(angleDifference) <= 28f) {
+            val macroRoadAngle = macroRoadAngleAt(
+                renderedCurve,
+                snapped.distanceAlongCurve,
+                snapped.routeAngle
+            )
+            val baseAngle = normalizeBearing(sideRoad.compassBearing - bearingDegrees)
+            val diff = normalizeSignedAngle(baseAngle - macroRoadAngle)
+            val relativeSign = sign(sideRoad.relativeAngle)
+            val screenAngle = if (
+                (relativeSign > 0f && diff < 0f) ||
+                (relativeSign < 0f && diff > 0f)
+            ) {
                 normalizeBearing(
-                    snapped.routeAngle + if (angleDifference > 0f) 29f else -29f
+                    macroRoadAngle +
+                        relativeSign * max(12f, abs(sideRoad.relativeAngle))
                 )
             } else {
-                projectedAngle
-            }.roundToInt() % 360
-            if (x !in 20..220 || y !in 75..215) return@mapNotNull null
-            ScreenSideRoadStub(
+                baseAngle
+            }
+            val x = snapped.point.x
+            val y = snapped.point.y
+            if (x !in 20.0..220.0 || y !in 75.0..215.0) return@mapNotNull null
+            StubCandidate(
+                id = sideRoad.id,
                 x = x,
                 y = y,
                 angle = screenAngle,
                 distanceMeters = distanceMeters(currentLocation, roadPoint)
             )
-        }.sortedBy(ScreenSideRoadStub::distanceMeters)
+        }.sortedBy(StubCandidate::distanceMeters)
 
         val visible = mutableListOf<ScreenSideRoadStub>()
+        val visibleCandidates = mutableListOf<StubCandidate>()
         for (candidate in candidates) {
             val overlapsSameDirection = visible.any { kept ->
                 pixelDistance(
-                    PixelPoint(candidate.x, candidate.y),
+                    PixelPoint(candidate.x.roundToInt(), candidate.y.roundToInt()),
                     PixelPoint(kept.x, kept.y)
-                ) < 16.0 && angularDifference(candidate.angle, kept.angle) <= 45
+                ) < 12.0 && angularDifference(
+                    normalizeBearing(candidate.angle).roundToInt() % 360,
+                    kept.angle
+                ) <= 45
             }
-            if (!overlapsSameDirection) visible += candidate
-            if (visible.size == MAX_SIDE_ROAD_STUBS) break
+            if (!overlapsSameDirection) {
+                visibleCandidates += candidate
+                visible += ScreenSideRoadStub(
+                    x = candidate.x.roundToInt(),
+                    y = candidate.y.roundToInt(),
+                    angle = normalizeBearing(candidate.angle).roundToInt() % 360,
+                    distanceMeters = candidate.distanceMeters,
+                    id = candidate.id
+                )
+            }
+            if (visibleCandidates.size == MAX_SIDE_ROAD_STUBS) break
         }
-        return visible
+        if (smoothedStubState == null) return visible
+
+        val visibleIds = visibleCandidates.mapTo(mutableSetOf(), StubCandidate::id)
+        smoothedStubState.keys.retainAll(visibleIds)
+        return visibleCandidates.map { candidate ->
+            val previous = smoothedStubState[candidate.id]
+            val state = if (previous == null) {
+                SmoothedStub(candidate.x, candidate.y, normalizeBearing(candidate.angle))
+            } else {
+                SmoothedStub(
+                    x = previous.x + (candidate.x - previous.x) * STUB_POSITION_ALPHA,
+                    y = previous.y + (candidate.y - previous.y) * STUB_POSITION_ALPHA,
+                    angle = normalizeBearing(
+                        previous.angle +
+                            shortestAngleDelta(previous.angle, candidate.angle) *
+                            STUB_ANGLE_ALPHA
+                    )
+                )
+            }
+            smoothedStubState[candidate.id] = state
+            ScreenSideRoadStub(
+                x = state.x.roundToInt(),
+                y = state.y.roundToInt(),
+                angle = state.angle.roundToInt() % 360,
+                distanceMeters = candidate.distanceMeters,
+                id = candidate.id
+            )
+        }
     }
 
     private fun sampleRoundedRouteCurve(points: List<PixelPoint>): List<ScreenCoordinate> {
@@ -523,6 +714,7 @@ object NavProjection {
     ): CurveSnap? {
         var closest: CurveSnap? = null
         var closestDistance = Double.POSITIVE_INFINITY
+        var distanceBeforeSegment = 0.0
         for (index in 1 until curve.size) {
             val start = curve[index - 1]
             val end = curve[index]
@@ -530,6 +722,7 @@ object NavProjection {
             val deltaY = end.y - start.y
             val segmentLengthSquared = deltaX * deltaX + deltaY * deltaY
             if (segmentLengthSquared == 0.0) continue
+            val segmentLength = sqrt(segmentLengthSquared)
             val fraction = (
                 ((target.x - start.x) * deltaX + (target.y - start.y) * deltaY) /
                     segmentLengthSquared
@@ -545,15 +738,63 @@ object NavProjection {
                     point = point,
                     routeAngle = normalizeBearing(
                         Math.toDegrees(atan2(deltaX, -deltaY)).toFloat()
-                    )
+                    ),
+                    distanceAlongCurve = distanceBeforeSegment + segmentLength * fraction
                 )
             }
+            distanceBeforeSegment += segmentLength
         }
         return closest
     }
 
-    private fun signedAngleDifference(angle: Float, reference: Float): Float =
-        ((normalizeBearing(angle) - normalizeBearing(reference) + 540f) % 360f) - 180f
+    private fun macroRoadAngleAt(
+        curve: List<ScreenCoordinate>,
+        distanceAlongCurve: Double,
+        fallbackAngle: Float
+    ): Float {
+        val before = pointAtCurveDistance(
+            curve,
+            distanceAlongCurve - MACRO_TANGENT_HALF_SPAN_PIXELS
+        )
+        val after = pointAtCurveDistance(
+            curve,
+            distanceAlongCurve + MACRO_TANGENT_HALF_SPAN_PIXELS
+        )
+        val deltaX = after.x - before.x
+        val deltaY = after.y - before.y
+        if (hypot(deltaX, deltaY) < 1e-6) return fallbackAngle
+        return normalizeBearing(Math.toDegrees(atan2(deltaX, -deltaY)).toFloat())
+    }
+
+    private fun pointAtCurveDistance(
+        curve: List<ScreenCoordinate>,
+        distance: Double
+    ): ScreenCoordinate {
+        if (curve.size < 2) return curve.firstOrNull() ?: ScreenCoordinate(0.0, 0.0)
+        val targetDistance = distance.coerceAtLeast(0.0)
+        var traversed = 0.0
+        for (index in 1 until curve.size) {
+            val start = curve[index - 1]
+            val end = curve[index]
+            val deltaX = end.x - start.x
+            val deltaY = end.y - start.y
+            val segmentLength = hypot(deltaX, deltaY)
+            if (segmentLength == 0.0) continue
+            if (targetDistance <= traversed + segmentLength) {
+                val fraction = ((targetDistance - traversed) / segmentLength)
+                    .coerceIn(0.0, 1.0)
+                return ScreenCoordinate(
+                    start.x + deltaX * fraction,
+                    start.y + deltaY * fraction
+                )
+            }
+            traversed += segmentLength
+        }
+        return curve.last()
+    }
+
+    private fun normalizeSignedAngle(degrees: Float): Float =
+        ((degrees + 540f) % 360f) - 180f
 
     private fun angularDifference(first: Int, second: Int): Int {
         val delta = abs(first - second)
@@ -563,16 +804,27 @@ object NavProjection {
     internal fun desiredLookaheadRadiusMeters(
         currentLocation: GeoPoint,
         route: NavigationRoute,
-        matcher: RouteProgressMatcher? = null
+        matcher: RouteProgressMatcher? = null,
+        routeProgressMeters: Double? = null
     ): Double {
         if (route.points.size < 2) return MAX_LOOKAHEAD_METERS
-        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        val progress = closestRouteProgress(
+            currentLocation,
+            route.points,
+            matcher,
+            routeProgressMeters
+        )
         val upcoming = route.steps.filter {
             it.type != "depart" && it.type != "arrive" &&
                 it.routePointIndex > progress.segmentIndex
         }
         val next = upcoming.firstOrNull() ?: return MAX_LOOKAHEAD_METERS
-        val distanceToNext = distanceToNextTurnMeters(currentLocation, route, matcher)
+        val distanceToNext = distanceToNextTurnMeters(
+            currentLocation,
+            route,
+            matcher,
+            routeProgressMeters
+        )
             ?: return MAX_LOOKAHEAD_METERS
         val hasCloseFollowup = upcoming.getOrNull(1)?.let { following ->
             distanceBetweenRoutePoints(
@@ -598,10 +850,16 @@ object NavProjection {
     fun distanceToNextTurnMeters(
         currentLocation: GeoPoint,
         route: NavigationRoute,
-        matcher: RouteProgressMatcher? = null
+        matcher: RouteProgressMatcher? = null,
+        routeProgressMeters: Double? = null
     ): Double? {
         if (route.points.size < 2) return null
-        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        val progress = closestRouteProgress(
+            currentLocation,
+            route.points,
+            matcher,
+            routeProgressMeters
+        )
         val nextTurn = route.steps.firstOrNull {
             it.type != "depart" && it.type != "arrive" &&
                 it.routePointIndex > progress.segmentIndex
@@ -609,18 +867,56 @@ object NavProjection {
         return remainingDistance(progress, route.points, nextTurn.routePointIndex)
     }
 
+    fun remainingRouteDistanceMeters(
+        currentLocation: GeoPoint,
+        route: NavigationRoute,
+        matcher: RouteProgressMatcher? = null
+    ): Double {
+        if (route.points.size < 2) return Double.POSITIVE_INFINITY
+        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        return remainingDistance(progress, route.points, route.points.lastIndex)
+    }
+
+    fun remainingRouteDistanceMetersAtProgress(
+        route: NavigationRoute,
+        progress: Float
+    ): Double {
+        if (route.points.size < 2) return Double.POSITIVE_INFINITY
+        val totalDistance = route.points.zipWithNext(::distanceMeters).sum()
+        val traveledDistance = totalDistance * progress.coerceIn(0f, 1f)
+        return (totalDistance - traveledDistance).coerceAtLeast(0.0)
+    }
+
+    fun routeProgressMetersAtProgress(
+        route: NavigationRoute,
+        progress: Float
+    ): Double {
+        val totalDistance = route.points.zipWithNext(::distanceMeters).sum()
+        return totalDistance * progress.coerceIn(0f, 1f)
+    }
+
+    fun routeDistanceMeters(route: NavigationRoute): Double =
+        route.totalDistanceMeters.takeIf { it.isFinite() && it > 0.0 }
+            ?: route.points.zipWithNext(::distanceMeters).sum()
+
     private fun projectRoute(
         currentLocation: GeoPoint,
         bearingDegrees: Float,
         route: NavigationRoute,
         lookaheadRadiusMeters: Double,
-        matcher: RouteProgressMatcher? = null
+        matcher: RouteProgressMatcher? = null,
+        routeProgressMeters: Double? = null
     ): ProjectedRoute {
         if (route.points.isEmpty()) {
             return ProjectedRoute(listOf(PixelPoint(120, 185)), emptySet())
         }
 
-        val progress = closestRouteProgress(currentLocation, route.points, matcher)
+        val progress = closestRouteProgress(
+            currentLocation,
+            route.points,
+            matcher,
+            routeProgressMeters
+        )
         val routeSlice = sliceRoute(
             currentLocation,
             progress,
@@ -766,7 +1062,6 @@ object NavProjection {
     }
 
     private fun maneuverCode(type: String, modifier: String, exit: Int): String {
-        if (type == "arrive") return "F"
         if (type in ROUNDABOUT_TYPES) return "O${exit.coerceIn(1, 6)}"
         if (type == "uturn" || modifier.contains("uturn", ignoreCase = true)) return "U"
         return when (modifier.lowercase(Locale.ROOT)) {
@@ -839,7 +1134,8 @@ object NavProjection {
 
     private data class CurveSnap(
         val point: ScreenCoordinate,
-        val routeAngle: Float
+        val routeAngle: Float,
+        val distanceAlongCurve: Double
     )
 
     private data class VisibleRoute(
@@ -850,9 +1146,18 @@ object NavProjection {
     private fun closestRouteProgress(
         location: GeoPoint,
         route: List<GeoPoint>,
-        matcher: RouteProgressMatcher? = null
+        matcher: RouteProgressMatcher? = null,
+        routeProgressMeters: Double? = null
     ): RouteProgress {
         if (route.size == 1) return RouteProgress(0, 0.0, route.first())
+        if (routeProgressMeters != null) {
+            return routeProgressAtDistance(
+                route,
+                cumulativeRouteDistances(route),
+                routeProgressMeters,
+                0
+            )
+        }
 
         val matched = matcher?.match(location, NavigationRoute(route, emptyList()))
         if (matched != null) {
@@ -865,6 +1170,39 @@ object NavProjection {
         }
 
         return closestRouteProgressInRange(location, route, 0, route.lastIndex - 1)
+    }
+
+    private fun routeProgressAtDistance(
+        route: List<GeoPoint>,
+        cumulativeDistances: DoubleArray,
+        targetDistanceMeters: Double,
+        firstSegmentIndex: Int
+    ): RouteProgress {
+        if (route.size == 1) return RouteProgress(0, 0.0, route.first())
+        val target = targetDistanceMeters.coerceIn(0.0, cumulativeDistances.last())
+        val firstIndex = firstSegmentIndex.coerceIn(0, route.lastIndex - 1)
+        for (index in firstIndex until route.lastIndex) {
+            val start = route[index]
+            val end = route[index + 1]
+            val startDistance = cumulativeDistances[index]
+            val segmentLength = cumulativeDistances[index + 1] - startDistance
+            if (target <= cumulativeDistances[index + 1] ||
+                index == route.lastIndex - 1
+            ) {
+                val fraction = if (segmentLength == 0.0) 0.0 else {
+                    ((target - startDistance) / segmentLength).coerceIn(0.0, 1.0)
+                }
+                return RouteProgress(
+                    segmentIndex = index,
+                    segmentFraction = fraction,
+                    closestPoint = GeoPoint(
+                        latitude = start.latitude + (end.latitude - start.latitude) * fraction,
+                        longitude = start.longitude + (end.longitude - start.longitude) * fraction
+                    )
+                )
+            }
+        }
+        return RouteProgress(route.lastIndex - 1, 1.0, route.last())
     }
 
     private fun closestRouteProgressInRange(
@@ -933,6 +1271,73 @@ object NavProjection {
             perpendicularDistanceMeters = progress.perpendicularDistanceMeters,
             segmentBearingDegrees = bearingBetween(progress.closestPoint, segmentEnd).toFloat()
         )
+    }
+
+    private fun findRouteMatch(
+        currentLocation: GeoPoint,
+        route: List<GeoPoint>,
+        cumulativeDistances: DoubleArray,
+        minDistanceMeters: Double,
+        maxDistanceMeters: Double
+    ): RouteMatch? {
+        if (route.size < 2) return null
+        var bestMatch: RouteMatch? = null
+        var bestDistanceSquared = Double.POSITIVE_INFINITY
+        for (index in 0 until route.lastIndex) {
+            val startDistance = cumulativeDistances[index]
+            val endDistance = cumulativeDistances[index + 1]
+            if (endDistance < minDistanceMeters || startDistance > maxDistanceMeters) continue
+
+            val segmentLength = endDistance - startDistance
+            val minimumFraction = if (segmentLength == 0.0) 0.0 else {
+                ((minDistanceMeters - startDistance) / segmentLength).coerceIn(0.0, 1.0)
+            }
+            val maximumFraction = if (segmentLength == 0.0) 0.0 else {
+                ((maxDistanceMeters - startDistance) / segmentLength).coerceIn(0.0, 1.0)
+            }
+            val (startEast, startNorth) = localMeters(currentLocation, route[index])
+            val (endEast, endNorth) = localMeters(currentLocation, route[index + 1])
+            val deltaEast = endEast - startEast
+            val deltaNorth = endNorth - startNorth
+            val lengthSquared = deltaEast * deltaEast + deltaNorth * deltaNorth
+            val projectedFraction = if (lengthSquared == 0.0) 0.0 else {
+                -(startEast * deltaEast + startNorth * deltaNorth) / lengthSquared
+            }
+            val fraction = projectedFraction.coerceIn(minimumFraction, maximumFraction)
+            val projectedEast = startEast + deltaEast * fraction
+            val projectedNorth = startNorth + deltaNorth * fraction
+            val distanceSquared =
+                projectedEast * projectedEast + projectedNorth * projectedNorth
+            if (distanceSquared < bestDistanceSquared) {
+                val closestPoint = GeoPoint(
+                    latitude = route[index].latitude +
+                        (route[index + 1].latitude - route[index].latitude) * fraction,
+                    longitude = route[index].longitude +
+                        (route[index + 1].longitude - route[index].longitude) * fraction
+                )
+                bestDistanceSquared = distanceSquared
+                bestMatch = RouteMatch(
+                    routeIndex = index,
+                    segmentFraction = fraction,
+                    closestPoint = closestPoint,
+                    perpendicularDistanceMeters = sqrt(distanceSquared),
+                    segmentBearingDegrees = bearingBetween(
+                        closestPoint,
+                        route[index + 1]
+                    ).toFloat()
+                )
+            }
+        }
+        return bestMatch
+    }
+
+    private fun cumulativeRouteDistances(route: List<GeoPoint>): DoubleArray {
+        val distances = DoubleArray(route.size)
+        for (index in 1 until route.size) {
+            distances[index] = distances[index - 1] +
+                distanceMeters(route[index - 1], route[index])
+        }
+        return distances
     }
 
     private fun remainingDistance(
