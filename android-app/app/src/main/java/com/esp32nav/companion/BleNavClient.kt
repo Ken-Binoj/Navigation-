@@ -22,7 +22,9 @@ import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -54,24 +56,35 @@ class BleNavClient private constructor(context: Context) {
 
     val connectionState: StateFlow<BleConnectionState> = _connectionState.asStateFlow()
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
+    val isRainLockEnabled: Boolean
+        get() = rainLockEnabled
+    val isProgressRingEnabled: Boolean
+        get() = progressRingEnabled
 
     @Volatile
     private var gatt: BluetoothGatt? = null
     @Volatile
     private var routeCharacteristic: BluetoothGattCharacteristic? = null
+    @Volatile
+    private var userRequestedDisconnect = false
+    @Volatile
+    private var rainLockEnabled = preferences.getBoolean(PREFERENCE_RAIN_LOCK, false)
+    @Volatile
+    private var progressRingEnabled =
+        preferences.getBoolean(PREFERENCE_PROGRESS_RING, false)
     private var scanCallback: ScanCallback? = null
     private var isDirectConnectionAttempt = false
-    private var lastWriteAtMillis = 0L
+    private var automaticReconnectAttempt = false
+    private var lastWriteMs = 0L
     private var pendingPayload: ByteArray? = null
-    private val flushPendingWrite: Runnable = Runnable {
-        writeScope.launch { flushPendingPayload() }
-    }
+    private var flushJob: Job? = null
 
     private val scanTimeout = Runnable {
         if (_connectionState.value == BleConnectionState.Scanning) {
             stopScanning()
             _connectionState.value = BleConnectionState.Disconnected
             _lastError.value = "No ESP32-Nav device found nearby."
+            scheduleAutomaticReconnect()
         }
     }
     private val directConnectTimeout = Runnable {
@@ -81,6 +94,18 @@ class BleNavClient private constructor(context: Context) {
             fallbackToScan()
         }
     }
+    private val automaticReconnect = Runnable {
+        if (userRequestedDisconnect ||
+            _connectionState.value != BleConnectionState.Disconnected
+        ) return@Runnable
+        automaticReconnectAttempt = true
+        val savedAddress = preferences.getString(PREFERENCE_LAST_ADDRESS, null)
+        if (savedAddress != null && MAC_ADDRESS.matches(savedAddress)) {
+            connectDirectly(savedAddress)
+        } else {
+            startScanning(RECONNECT_SCAN_TIMEOUT_MILLIS)
+        }
+    }
 
     @get:SuppressLint("MissingPermission")
     val isBluetoothEnabled: Boolean
@@ -88,6 +113,9 @@ class BleNavClient private constructor(context: Context) {
 
     @SuppressLint("MissingPermission")
     fun connect() {
+        userRequestedDisconnect = false
+        automaticReconnectAttempt = false
+        handler.removeCallbacks(automaticReconnect)
         if (!hasRequiredBlePermissions()) {
             _lastError.value = "Bluetooth permissions are required before scanning."
             return
@@ -136,7 +164,7 @@ class BleNavClient private constructor(context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startScanning() {
+    private fun startScanning(timeoutMillis: Long = SCAN_TIMEOUT_MILLIS) {
         isDirectConnectionAttempt = false
         handler.removeCallbacks(directConnectTimeout)
         _connectionState.value = BleConnectionState.Scanning
@@ -165,6 +193,7 @@ class BleNavClient private constructor(context: Context) {
                 stopScanning()
                 _connectionState.value = BleConnectionState.Disconnected
                 _lastError.value = "BLE scan failed (code $errorCode)."
+                scheduleAutomaticReconnect()
             }
         }
 
@@ -178,13 +207,15 @@ class BleNavClient private constructor(context: Context) {
                 scanCallback = null
                 _connectionState.value = BleConnectionState.Disconnected
                 _lastError.value = "This device does not support BLE scanning."
+                scheduleAutomaticReconnect()
                 return
             }
-            handler.postDelayed(scanTimeout, SCAN_TIMEOUT_MILLIS)
+            handler.postDelayed(scanTimeout, timeoutMillis)
         } catch (error: SecurityException) {
             stopScanning()
             _connectionState.value = BleConnectionState.Disconnected
             _lastError.value = "Bluetooth scan permission was not granted: ${error.message}"
+            scheduleAutomaticReconnect()
         }
     }
 
@@ -212,25 +243,52 @@ class BleNavClient private constructor(context: Context) {
         routeCharacteristic = null
         failedGatt?.disconnect()
         failedGatt?.close()
-        startScanning()
+        startScanning(
+            if (automaticReconnectAttempt) {
+                RECONNECT_SCAN_TIMEOUT_MILLIS
+            } else {
+                SCAN_TIMEOUT_MILLIS
+            }
+        )
     }
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        userRequestedDisconnect = true
+        handler.removeCallbacks(automaticReconnect)
         handler.removeCallbacks(scanTimeout)
         handler.removeCallbacks(directConnectTimeout)
-        handler.removeCallbacks(flushPendingWrite)
+        flushJob?.cancel()
+        flushJob = null
         stopScanning()
         val currentGatt = gatt
         gatt = null
         isDirectConnectionAttempt = false
         routeCharacteristic = null
         pendingPayload = null
-        lastWriteAtMillis = 0L
+        lastWriteMs = 0L
         _connectionState.value = BleConnectionState.Disconnected
         if (currentGatt != null) {
             currentGatt.disconnect()
             currentGatt.close()
+        }
+    }
+
+    fun setDisplayConfig(rainLock: Boolean, progressRing: Boolean) {
+        rainLockEnabled = rainLock
+        progressRingEnabled = progressRing
+        preferences.edit()
+            .putBoolean(PREFERENCE_RAIN_LOCK, rainLock)
+            .putBoolean(PREFERENCE_PROGRESS_RING, progressRing)
+            .apply()
+        if (_connectionState.value != BleConnectionState.Connected) return
+        val packet = configPacket().toByteArray(Charsets.UTF_8)
+        writeScope.launch {
+            writeMutex.withLock {
+                if (_connectionState.value == BleConnectionState.Connected) {
+                    writePayload(packet)
+                }
+            }
         }
     }
 
@@ -245,17 +303,32 @@ class BleNavClient private constructor(context: Context) {
             return@withLock false
         }
 
-        val elapsed = SystemClock.elapsedRealtime() - lastWriteAtMillis
-        if (pendingPayload == null &&
-            (lastWriteAtMillis == 0L || elapsed >= WRITE_INTERVAL_MILLIS)
-        ) {
+        if (packet == IDLE_PACKET || packet.startsWith("CFG|")) {
+            if (packet == IDLE_PACKET) {
+                flushJob?.cancel()
+                flushJob = null
+                pendingPayload = null
+            }
+            return@withLock writePayload(bytes)
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - lastWriteMs
+        if (lastWriteMs == 0L || elapsed >= WRITE_INTERVAL_MILLIS) {
+            flushJob?.cancel()
+            flushJob = null
+            pendingPayload = null
             return@withLock writePayload(bytes)
         }
 
         pendingPayload = coalesceLatestPayload(pendingPayload, bytes)
-        val remaining = (WRITE_INTERVAL_MILLIS - elapsed).coerceAtLeast(0L)
-        handler.removeCallbacks(flushPendingWrite)
-        handler.postDelayed(flushPendingWrite, remaining)
+        if (flushJob?.isActive != true) {
+            val remaining = (WRITE_INTERVAL_MILLIS - elapsed).coerceAtLeast(0L)
+            flushJob = writeScope.launch {
+                delay(remaining)
+                flushPendingPayload()
+            }
+        }
         _lastError.value = null
         true
         }
@@ -268,13 +341,10 @@ class BleNavClient private constructor(context: Context) {
                 pendingPayload = null
                 return@withLock
             }
-            val elapsed = SystemClock.elapsedRealtime() - lastWriteAtMillis
-            if (lastWriteAtMillis != 0L && elapsed < WRITE_INTERVAL_MILLIS) {
-                handler.postDelayed(
-                    flushPendingWrite,
-                    WRITE_INTERVAL_MILLIS - elapsed
-                )
-                return@withLock
+            var elapsed = SystemClock.elapsedRealtime() - lastWriteMs
+            while (lastWriteMs != 0L && elapsed < WRITE_INTERVAL_MILLIS) {
+                delay(WRITE_INTERVAL_MILLIS - elapsed)
+                elapsed = SystemClock.elapsedRealtime() - lastWriteMs
             }
             pendingPayload = null
             if (!writePayload(bytes)) pendingPayload = bytes
@@ -308,7 +378,7 @@ class BleNavClient private constructor(context: Context) {
             _lastError.value = "The BLE route write was rejected."
             return false
         }
-        lastWriteAtMillis = SystemClock.elapsedRealtime()
+        lastWriteMs = SystemClock.elapsedRealtime()
         _lastError.value = null
         return true
     }
@@ -317,8 +387,8 @@ class BleNavClient private constructor(context: Context) {
         if (previous == null) return latest
         val previousText = previous.toString(Charsets.UTF_8)
         val latestText = latest.toString(Charsets.UTF_8)
-        val previousParts = previousText.split('|', limit = 5)
-        val latestParts = latestText.split('|', limit = 5)
+        val previousParts = previousText.split('|', limit = 6)
+        val latestParts = latestText.split('|', limit = 6)
         if (latestParts.size >= 4 && latestParts[0] != "F" &&
             latestParts[3].isEmpty() && previousParts.size >= 4 &&
             previousParts[3].isNotEmpty()
@@ -330,7 +400,9 @@ class BleNavClient private constructor(context: Context) {
                 .filter(String::isNotEmpty)
             fun mergePayload(labelValue: String = label): String =
                 "${latestParts[0]}|${latestParts[1]}|" +
-                    "${points.joinToString(";")}|$labelValue|${stubs.joinToString(";")}"
+                    "${points.joinToString(";")}|$labelValue|" +
+                    "${stubs.joinToString(";")}" +
+                    if (latestParts.size >= 6) "|${latestParts[5]}" else ""
 
             var merged = mergePayload()
             while (merged.toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES &&
@@ -366,20 +438,23 @@ class BleNavClient private constructor(context: Context) {
     }
 
     private fun resetWriteQueue() {
-        handler.removeCallbacks(flushPendingWrite)
+        flushJob?.cancel()
+        flushJob = null
         pendingPayload = null
-        lastWriteAtMillis = 0L
+        lastWriteMs = 0L
     }
 
     @SuppressLint("MissingPermission")
     fun close() {
+        handler.removeCallbacks(automaticReconnect)
         handler.removeCallbacks(scanTimeout)
         handler.removeCallbacks(directConnectTimeout)
-        handler.removeCallbacks(flushPendingWrite)
+        flushJob?.cancel()
+        flushJob = null
         stopScanning()
         isDirectConnectionAttempt = false
         pendingPayload = null
-        lastWriteAtMillis = 0L
+        lastWriteMs = 0L
         gatt?.close()
         gatt = null
         routeCharacteristic = null
@@ -428,6 +503,7 @@ class BleNavClient private constructor(context: Context) {
                     routeCharacteristic = null
                     handler.post { resetWriteQueue() }
                     _connectionState.value = BleConnectionState.Disconnected
+                    scheduleAutomaticReconnect()
                 }
             }
         }
@@ -464,6 +540,11 @@ class BleNavClient private constructor(context: Context) {
             preferences.edit()
                 .putString(PREFERENCE_LAST_ADDRESS, currentGatt.device.address)
                 .apply()
+            if (!writePayload(configPacket().toByteArray(Charsets.UTF_8))) {
+                currentGatt.disconnect()
+                return
+            }
+            automaticReconnectAttempt = false
             _lastError.value = null
             _connectionState.value = BleConnectionState.Connected
         }
@@ -487,6 +568,16 @@ class BleNavClient private constructor(context: Context) {
         _lastError.value = message
         routeCharacteristic = null
         _connectionState.value = BleConnectionState.Disconnected
+        scheduleAutomaticReconnect()
+    }
+
+    private fun configPacket(): String =
+        "CFG|R${if (rainLockEnabled) 1 else 0}|P${if (progressRingEnabled) 1 else 0}"
+
+    private fun scheduleAutomaticReconnect() {
+        if (userRequestedDisconnect) return
+        handler.removeCallbacks(automaticReconnect)
+        handler.postDelayed(automaticReconnect, RECONNECT_INTERVAL_MILLIS)
     }
 
     private fun hasRequiredBlePermissions(): Boolean {
@@ -506,14 +597,19 @@ class BleNavClient private constructor(context: Context) {
 
     companion object {
         const val DEVICE_NAME = "ESP32-Nav"
+        private const val IDLE_PACKET = "IDLE"
         private const val REQUESTED_MTU = 512
-        private const val MIN_WRITE_MTU = 323
-        private const val MAX_PAYLOAD_BYTES = 320
+        private const val MIN_WRITE_MTU = 383
+        private const val MAX_PAYLOAD_BYTES = 380
         private const val SCAN_TIMEOUT_MILLIS = 10_000L
+        private const val RECONNECT_SCAN_TIMEOUT_MILLIS = 5_000L
         private const val DIRECT_CONNECT_TIMEOUT_MILLIS = 3_000L
+        private const val RECONNECT_INTERVAL_MILLIS = 4_000L
         private const val WRITE_INTERVAL_MILLIS = 150L
         private const val PREFERENCES_NAME = "ble_nav_preferences"
         private const val PREFERENCE_LAST_ADDRESS = "last_connected_address"
+        private const val PREFERENCE_RAIN_LOCK = "rain_lock_enabled"
+        private const val PREFERENCE_PROGRESS_RING = "progress_ring_enabled"
         private val MAC_ADDRESS =
             Regex("(?i)[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
         val SERVICE_UUID: UUID = UUID.fromString("12345678-1234-1234-1234-1234567890ab")

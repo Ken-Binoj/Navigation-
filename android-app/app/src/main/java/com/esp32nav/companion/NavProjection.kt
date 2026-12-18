@@ -53,6 +53,7 @@ object NavProjection {
     private const val SLICE_LOOKAHEAD_MULTIPLIER = 1.15
     private const val MAX_PACKET_POINTS = 20
     private const val MAX_PACKET_BYTES = 320
+    private const val MAX_EXTENDED_PACKET_BYTES = 380
     private const val MAX_LABEL_CHARACTERS = 24
     private const val MAX_SIDE_ROAD_STUBS = 6
     private const val STUB_POSITION_ALPHA = 0.45
@@ -66,6 +67,45 @@ object NavProjection {
     private const val ROUTE_MATCH_FALLBACK_DISTANCE_METERS = 60.0
     private const val ARRIVAL_REMAINING_METERS = 20.0
     private const val SIMULATION_ARRIVAL_PROGRESS = 0.999
+
+    fun formatMeta(
+        progressPct: Int,
+        remainingDistanceText: String,
+        etaText: String,
+        rainLockEnabled: Boolean,
+        progressRingEnabled: Boolean,
+        rerouting: Boolean
+    ): String {
+        require(progressPct in 0..100) { "Trip progress must be between 0 and 100." }
+        val remaining = remainingDistanceText.replace(',', ' ').replace('|', ' ').trim()
+        val eta = etaText.replace(',', ' ').replace('|', ' ').trim()
+        require(remaining.isNotEmpty() && eta.isNotEmpty()) {
+            "Trip metadata requires remaining distance and ETA."
+        }
+        return "$progressPct,$remaining,$eta," +
+            "R${if (rainLockEnabled) 1 else 0}" +
+            "P${if (progressRingEnabled) 1 else 0}" +
+            "A${if (rerouting) 1 else 0}"
+    }
+
+    fun appendMeta(payload: String, meta: String): String {
+        if (payload.startsWith("F|")) return payload
+        val packet = "$payload|$meta"
+        require(packet.toByteArray(Charsets.UTF_8).size <= MAX_EXTENDED_PACKET_BYTES) {
+            "Navigation payload exceeds the 380-byte BLE limit"
+        }
+        return packet
+    }
+
+    fun formatRemainingTripDistance(distanceMeters: Double): String {
+        if (!distanceMeters.isFinite()) return "--"
+        val distance = distanceMeters.coerceAtLeast(0.0)
+        return if (distance < 1_000.0) {
+            "${distance.roundToInt()} m"
+        } else {
+            "${(distance / 1_000.0).roundToInt()} km"
+        }
+    }
 
     data class RouteMatch(
         val routeIndex: Int,
@@ -897,7 +937,10 @@ object NavProjection {
 
     fun routeDistanceMeters(route: NavigationRoute): Double =
         route.totalDistanceMeters.takeIf { it.isFinite() && it > 0.0 }
-            ?: route.points.zipWithNext(::distanceMeters).sum()
+            ?: routeGeometryDistanceMeters(route)
+
+    fun routeGeometryDistanceMeters(route: NavigationRoute): Double =
+        route.points.zipWithNext(::distanceMeters).sum()
 
     private fun projectRoute(
         currentLocation: GeoPoint,

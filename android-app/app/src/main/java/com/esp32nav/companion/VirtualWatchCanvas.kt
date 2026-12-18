@@ -147,9 +147,9 @@ fun VirtualWatchCanvas(
 }
 
 private fun parsePreviewPayload(payload: String): PreviewPayload? {
-    if (payload.toByteArray(Charsets.UTF_8).size > 320) return null
-    val parts = payload.split('|', limit = 5)
-    if (parts.size !in 3..5 || parts[0].isBlank() || parts[1].isBlank()) return null
+    if (payload.toByteArray(Charsets.UTF_8).size > 380) return null
+    val parts = payload.split('|', limit = 6)
+    if (parts.size !in 3..6 || parts[0].isBlank() || parts[1].isBlank()) return null
     val arrow = parts[0]
     if (arrow !in setOf("S", "L", "R", "SL", "SR", "U", "F") &&
         !ROUNDABOUT_CODE.matches(arrow)

@@ -22,10 +22,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import org.json.JSONException
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class NavForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -48,9 +52,11 @@ class NavForegroundService : Service() {
     private var placeLookupJob: Job? = null
     private var rerouteJob: Job? = null
     private var connectionWatcher: Job? = null
+    private var keepaliveJob: Job? = null
     private var lastMovingBearing: Float? = null
     private var offRouteSinceMillis = 0L
     private var lastRerouteAtMillis = 0L
+    private var isReroutingOrOffRoute = false
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -98,6 +104,7 @@ class NavForegroundService : Service() {
         acquireWakeLock()
         startLocationTracking()
         observeBleConnection()
+        startKeepalive()
         return START_REDELIVER_INTENT
     }
 
@@ -107,6 +114,7 @@ class NavForegroundService : Service() {
         placeLookupJob?.cancel()
         rerouteJob?.cancel()
         connectionWatcher?.cancel()
+        keepaliveJob?.cancel()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         serviceScope.coroutineContext[Job]?.cancel()
@@ -154,7 +162,7 @@ class NavForegroundService : Service() {
             bearing
         )
         publishSample(point, bearing, gpsText)
-        checkForReroute(point, match)
+        checkForReroute(location, point, match)
         serviceScope.launch {
             resolvePlaceNameIfEligible(location, point)
             sendLatestPayload()
@@ -178,12 +186,23 @@ class NavForegroundService : Service() {
         }
     }
 
-    private fun checkForReroute(point: GeoPoint, match: NavProjection.RouteMatch?) {
+    private fun checkForReroute(
+        location: Location,
+        point: GeoPoint,
+        match: NavProjection.RouteMatch?
+    ) {
+        if (!location.hasAccuracy() || location.accuracy > MAX_REROUTE_ACCURACY_METERS) {
+            return
+        }
         val now = android.os.SystemClock.elapsedRealtime()
         if (match == null || match.perpendicularDistanceMeters <= OFF_ROUTE_DISTANCE_METERS) {
             offRouteSinceMillis = 0L
+            rerouteJob?.cancel()
+            rerouteJob = null
+            updateReroutingState(false)
             return
         }
+        updateReroutingState(true)
         if (offRouteSinceMillis == 0L) offRouteSinceMillis = now
         val longEnough = now - offRouteSinceMillis >= OFF_ROUTE_DURATION_MILLIS
         val cooldownComplete = lastRerouteAtMillis == 0L ||
@@ -204,6 +223,7 @@ class NavForegroundService : Service() {
                 routeMatcher.reset()
                 payloadSmoother = NavProjection.RoutePayloadSmoother()
                 offRouteSinceMillis = 0L
+                updateReroutingState(false)
                 publishRoute(activeRoute!!, "Reroute complete")
                 sendLatestPayload()
             } catch (error: IOException) {
@@ -235,7 +255,7 @@ class NavForegroundService : Service() {
         } else {
             ""
         }
-        val packet = payloadSmoother.buildPayload(
+        val routePacket = payloadSmoother.buildPayload(
             sample.location,
             sample.bearingDegrees,
             route,
@@ -243,6 +263,32 @@ class NavForegroundService : Service() {
             label = label,
             arrivalLabel = arrivalLabel,
         )
+        val totalDistance = NavProjection.routeDistanceMeters(route)
+        val geometryDistance = NavProjection.routeGeometryDistanceMeters(route)
+        val progressPct = if (geometryDistance > 0.0) {
+            (routeMatcher.lastMatchedRouteDistanceMeters / geometryDistance * 100.0)
+                .toInt().coerceIn(0, 100)
+        } else {
+            0
+        }
+        val etaSeconds = (if (totalDistance > 0.0 && route.durationSeconds > 0.0) {
+            (route.durationSeconds * remainingRouteMeters / totalDistance).toLong()
+        } else {
+            0L
+        })
+        val etaText = SimpleDateFormat("h:mm a", Locale.getDefault()).format(
+            Date(System.currentTimeMillis() + etaSeconds * 1_000L)
+        )
+        val meta = NavProjection.formatMeta(
+            progressPct = progressPct,
+            remainingDistanceText =
+                NavProjection.formatRemainingTripDistance(remainingRouteMeters),
+            etaText = etaText,
+            rainLockEnabled = bleClient.isRainLockEnabled,
+            progressRingEnabled = bleClient.isProgressRingEnabled,
+            rerouting = isReroutingOrOffRoute
+        )
+        val packet = NavProjection.appendMeta(routePacket, meta)
         val sent = try {
             bleClient.sendPayload(packet)
         } catch (error: IllegalArgumentException) {
@@ -274,6 +320,18 @@ class NavForegroundService : Service() {
         }
     }
 
+    private fun startKeepalive() {
+        if (keepaliveJob?.isActive == true) return
+        keepaliveJob = serviceScope.launch {
+            while (true) {
+                delay(KEEPALIVE_INTERVAL_MILLIS)
+                if (bleClient.connectionState.value == BleConnectionState.Connected) {
+                    sendLatestPayload()
+                }
+            }
+        }
+    }
+
     private fun publishSample(point: GeoPoint, bearing: Float, status: String) {
         publish(ACTION_UPDATE) {
             putExtra(EXTRA_LATITUDE, point.latitude)
@@ -286,6 +344,12 @@ class NavForegroundService : Service() {
 
     private fun publishStatus(status: String) {
         publish(ACTION_UPDATE) { putExtra(EXTRA_STATUS, status) }
+    }
+
+    private fun updateReroutingState(active: Boolean) {
+        if (isReroutingOrOffRoute == active) return
+        isReroutingOrOffRoute = active
+        publish(ACTION_UPDATE) { putExtra(EXTRA_REROUTING, active) }
     }
 
     private fun publishPayload(payload: String) {
@@ -355,14 +419,17 @@ class NavForegroundService : Service() {
         const val EXTRA_PLACE_NAME = "place_name"
         const val EXTRA_STATUS = "status"
         const val EXTRA_PAYLOAD = "payload"
+        const val EXTRA_REROUTING = "rerouting_or_off_route"
 
         private const val NOTIFICATION_CHANNEL_ID = "navigation_session"
         private const val NOTIFICATION_ID = 501
         private const val MAX_GEOCODE_ACCURACY_METERS = 60f
         private const val MAX_GEOCODE_LOCATION_AGE_NANOS = 15_000_000_000L
         private const val OFF_ROUTE_DISTANCE_METERS = 45.0
+        private const val MAX_REROUTE_ACCURACY_METERS = 40f
         private const val OFF_ROUTE_DURATION_MILLIS = 3_000L
         private const val REROUTE_COOLDOWN_MILLIS = 10_000L
         private const val ARRIVAL_RADIUS_METERS = 20.0
+        private const val KEEPALIVE_INTERVAL_MILLIS = 2_500L
     }
 }

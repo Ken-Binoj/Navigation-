@@ -38,6 +38,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -79,6 +80,9 @@ import kotlinx.coroutines.flow.filterNotNull
 import androidx.compose.animation.core.Animatable
 import org.json.JSONException
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
@@ -129,6 +133,9 @@ private fun NavigationScreen() {
     val shareParser = remember { GoogleMapsShareParser(context) }
     val placeNameResolver = remember { PlaceNameResolver(context) }
     val bleClient = remember { BleNavClient.getInstance(context) }
+    val displayPreferences = remember {
+        context.getSharedPreferences("ble_nav_preferences", Context.MODE_PRIVATE)
+    }
     val connectionState by bleClient.connectionState.collectAsState()
     val bleError by bleClient.lastError.collectAsState()
     val locationClient = remember { LocationServices.getFusedLocationProviderClient(context) }
@@ -150,6 +157,7 @@ private fun NavigationScreen() {
     }
     var lastSentPlaceName by remember { mutableStateOf("") }
     var liveLocationEligibleForGeocoding by remember { mutableStateOf(false) }
+    var liveLocationAccuracyMeters by remember { mutableFloatStateOf(Float.POSITIVE_INFINITY) }
     var permissionMessage by remember { mutableStateOf<String?>(null) }
     var isFetchingRoute by remember { mutableStateOf(false) }
     var isResolvingSharedRoute by remember { mutableStateOf(false) }
@@ -158,6 +166,13 @@ private fun NavigationScreen() {
     var sharedRouteAvailable by remember { mutableStateOf(false) }
     var tripActive by remember { mutableStateOf(false) }
     var isRerouting by remember { mutableStateOf(false) }
+    var isReroutingOrOffRoute by remember { mutableStateOf(false) }
+    var rainLockEnabled by remember {
+        mutableStateOf(displayPreferences.getBoolean("rain_lock_enabled", false))
+    }
+    var progressRingEnabled by remember {
+        mutableStateOf(displayPreferences.getBoolean("progress_ring_enabled", false))
+    }
     var retryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingPermissionAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingPermissionSet by remember { mutableStateOf(emptyList<String>()) }
@@ -166,6 +181,14 @@ private fun NavigationScreen() {
     val routeMatcher = remember(route) { NavProjection.RouteProgressMatcher() }
     val currentRoute by rememberUpdatedState(route)
     val currentRouteMatcher by rememberUpdatedState(routeMatcher)
+
+    LaunchedEffect(rainLockEnabled, progressRingEnabled) {
+        displayPreferences.edit()
+            .putBoolean("rain_lock_enabled", rainLockEnabled)
+            .putBoolean("progress_ring_enabled", progressRingEnabled)
+            .apply()
+        bleClient.setDisplayConfig(rainLockEnabled, progressRingEnabled)
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -249,6 +272,7 @@ private fun NavigationScreen() {
                         placeNameResolver.reset()
                         currentPlaceName = RouteRepository.FALLBACK_PLACE_NAME
                         lastSentPlaceName = ""
+                        isReroutingOrOffRoute = false
                         servicePayload = null
                         liveLocationEligibleForGeocoding = false
                         tripActive = true
@@ -285,6 +309,7 @@ private fun NavigationScreen() {
 
     fun startSimulation() {
         isAutoRunning = false
+        isReroutingOrOffRoute = false
         tripActive = false
         liveGpsMode = false
         liveSample = null
@@ -493,6 +518,12 @@ private fun NavigationScreen() {
                     ?.let { servicePayload = it }
                 intent.getStringExtra(NavForegroundService.EXTRA_STATUS)
                     ?.let { routeMessage = it }
+                if (intent.hasExtra(NavForegroundService.EXTRA_REROUTING)) {
+                    isReroutingOrOffRoute = intent.getBooleanExtra(
+                        NavForegroundService.EXTRA_REROUTING,
+                        false
+                    )
+                }
 
                 val updatedRoute = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getSerializableExtra(
@@ -536,6 +567,11 @@ private fun NavigationScreen() {
                         location.accuracy <= MAX_GEOCODE_ACCURACY_METERS &&
                         location.elapsedRealtimeNanos > 0L &&
                         locationAgeNanos in 0L..MAX_GEOCODE_LOCATION_AGE_NANOS
+                liveLocationAccuracyMeters = if (location.hasAccuracy()) {
+                    location.accuracy
+                } else {
+                    Float.POSITIVE_INFINITY
+                }
                 val routeMatch = routeMatcher.match(locationPoint, route)
                 val bearing = if (
                     location.hasBearing() && location.hasSpeed() && location.speed >= 2.0f
@@ -563,15 +599,22 @@ private fun NavigationScreen() {
             var offRouteSinceMillis = 0L
             var lastRerouteAtMillis = 0L
 
-            snapshotFlow { liveSample }
+            snapshotFlow {
+                liveSample?.let { sample -> sample to liveLocationAccuracyMeters }
+            }
                 .filterNotNull()
-                .collect { sample ->
+                .collect { (sample, accuracyMeters) ->
+                    if (!accuracyMeters.isFinite() || accuracyMeters > 40f) {
+                        return@collect
+                    }
                     val match = currentRouteMatcher.match(sample.location, currentRoute)
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (match == null || match.perpendicularDistanceMeters <= OFF_ROUTE_DISTANCE_METERS) {
                         offRouteSinceMillis = 0L
+                        isReroutingOrOffRoute = false
                         return@collect
                     }
+                    isReroutingOrOffRoute = true
                     if (offRouteSinceMillis == 0L) offRouteSinceMillis = now
                     val offRouteLongEnough =
                         now - offRouteSinceMillis >= OFF_ROUTE_DURATION_MILLIS
@@ -596,6 +639,7 @@ private fun NavigationScreen() {
                         route = result.routes.firstOrNull() ?: result.route
                         routeMessage = "Reroute complete · ${formatRouteDistance(route.totalDistanceMeters)}"
                         offRouteSinceMillis = 0L
+                        isReroutingOrOffRoute = false
                     } catch (error: IOException) {
                         routeMessage = error.message?.takeIf {
                             it.startsWith("OSRM route failed:")
@@ -642,6 +686,50 @@ private fun NavigationScreen() {
         NavProjection.routeProgressMetersAtProgress(route, progress)
     }
     val activeSample = if (liveGpsMode) liveSample ?: simulationSample else simulationSample
+    val totalTripDistanceMeters = NavProjection.routeDistanceMeters(route)
+    val remainingTripDistanceMeters = if (liveGpsMode) {
+        NavProjection.remainingRouteDistanceMeters(
+            activeSample.location,
+            route,
+            routeMatcher
+        )
+    } else {
+        NavProjection.remainingRouteDistanceMetersAtProgress(route, progress)
+    }.coerceAtLeast(0.0)
+    val tripProgressPct = if (totalTripDistanceMeters > 0.0) {
+        if (liveGpsMode) {
+            val geometryDistance = NavProjection.routeGeometryDistanceMeters(route)
+            if (geometryDistance > 0.0) {
+                ((geometryDistance - remainingTripDistanceMeters) /
+                    geometryDistance * 100.0).toInt().coerceIn(0, 100)
+            } else {
+                0
+            }
+        } else {
+            (progress * 100.0f).toInt().coerceIn(0, 100)
+        }
+    } else {
+        0
+    }
+    val estimatedRemainingSeconds = (if (
+        totalTripDistanceMeters > 0.0 && route.durationSeconds > 0.0
+    ) {
+        route.durationSeconds * remainingTripDistanceMeters / totalTripDistanceMeters
+    } else {
+        remainingTripDistanceMeters / 25.0
+    }).toLong().coerceAtLeast(0L)
+    val etaText = SimpleDateFormat("h:mm a", Locale.getDefault()).format(
+        Date(System.currentTimeMillis() + estimatedRemainingSeconds * 1_000L)
+    )
+    val tripMeta = NavProjection.formatMeta(
+        progressPct = tripProgressPct,
+        remainingDistanceText =
+            NavProjection.formatRemainingTripDistance(remainingTripDistanceMeters),
+        etaText = etaText,
+        rainLockEnabled = rainLockEnabled,
+        progressRingEnabled = progressRingEnabled,
+        rerouting = isReroutingOrOffRoute
+    )
     LaunchedEffect(isAutoRunning, route) {
         if (!isAutoRunning) return@LaunchedEffect
         val totalDistanceMeters = NavProjection.routeDistanceMeters(route).toFloat()
@@ -724,17 +812,21 @@ private fun NavigationScreen() {
         routeMatcher,
         currentPlaceName,
         lastSentPlaceName,
+        tripMeta,
         arrivalLabel,
         simulationRouteProgressMeters
     ) {
-        routeSmoother.buildPayload(
-            activeSample.location,
-            renderedBearing,
-            route,
-            routeMatcher,
-            label = packetLabel,
-            arrivalLabel = arrivalLabel,
-            routeProgressMeters = simulationRouteProgressMeters
+        NavProjection.appendMeta(
+            routeSmoother.buildPayload(
+                activeSample.location,
+                renderedBearing,
+                route,
+                routeMatcher,
+                label = packetLabel,
+                arrivalLabel = arrivalLabel,
+                routeProgressMeters = simulationRouteProgressMeters
+            ),
+            tripMeta
         )
     }
     val payload = if (tripActive) servicePayload ?: computedPayload else computedPayload
@@ -769,7 +861,8 @@ private fun NavigationScreen() {
                 .collect { packet ->
                     try {
                         if (bleClient.sendPayload(packet)) {
-                            val label = packet.substringAfterLast('|', "")
+                            val label = packet.split('|', limit = 6)
+                                .getOrElse(3) { "" }
                             if (packet.startsWith("F|")) {
                                 lastSentPlaceName = ""
                             } else if (label.isNotEmpty()) {
@@ -779,6 +872,24 @@ private fun NavigationScreen() {
                     } catch (error: IllegalArgumentException) {
                         routeMessage = error.message ?: "Could not send the route payload."
                     }
+            }
+        }
+    }
+
+    LaunchedEffect(connectionState, tripActive, routeLoaded, showingRouteSelection) {
+        if (connectionState != BleConnectionState.Connected ||
+            tripActive || !routeLoaded || showingRouteSelection
+        ) {
+            return@LaunchedEffect
+        }
+        while (true) {
+            kotlinx.coroutines.delay(2_500L)
+            if (bleClient.connectionState.value == BleConnectionState.Connected) {
+                try {
+                    bleClient.sendPayload(latestPayload.value)
+                } catch (error: IllegalArgumentException) {
+                    routeMessage = error.message ?: "Could not send the route payload."
+                }
             }
         }
     }
@@ -904,6 +1015,12 @@ private fun NavigationScreen() {
                         )
                         Button(
                             onClick = {
+                                scope.launch {
+                                    if (!bleClient.sendPayload("IDLE")) {
+                                        routeMessage = bleClient.lastError.value
+                                            ?: "Could not return the display to idle."
+                                    }
+                                }
                                 isAutoRunning = false
                                 tripActive = false
                                 liveGpsMode = false
@@ -979,7 +1096,7 @@ private fun NavigationScreen() {
                         fontSize = 10.sp
                     )
                     Text(
-                        text = "Build #11",
+                        text = "Build #13",
                         color = Color(0xFF657181),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 9.sp
@@ -1064,6 +1181,7 @@ private fun NavigationScreen() {
                             isAutoRunning = false
                             if (liveGpsMode) {
                                 liveGpsMode = false
+                                isReroutingOrOffRoute = false
                                 liveSample = null
                                 liveLocationEligibleForGeocoding = false
                                 locationMessage = "Simulator ready"
@@ -1080,6 +1198,48 @@ private fun NavigationScreen() {
                         Text(if (liveGpsMode) "Use Simulator" else "Live GPS Mode")
                     }
                 }
+            }
+
+            if (!showingRouteSelection) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = Color(0xFF141922),
+                    shape = MaterialTheme.shapes.medium
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Rain Lock",
+                                modifier = Modifier.weight(1f),
+                                color = Color.White,
+                                fontSize = 14.sp
+                            )
+                            Switch(
+                                checked = rainLockEnabled,
+                                onCheckedChange = { rainLockEnabled = it }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Outer-Bezel Trip Progress",
+                                modifier = Modifier.weight(1f),
+                                color = Color.White,
+                                fontSize = 14.sp
+                            )
+                            Switch(
+                                checked = progressRingEnabled,
+                                onCheckedChange = { progressRingEnabled = it }
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
             }
 
             Button(

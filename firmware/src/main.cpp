@@ -6,13 +6,15 @@
 
 #include "display_config.h"
 
+#define LEAN_DIR_SIGN 1.0f
+
 namespace {
 
 constexpr char kDeviceName[] = "ESP32-Nav";
 constexpr char kServiceUuid[] = "12345678-1234-1234-1234-1234567890ab";
 constexpr char kRouteCharacteristicUuid[] =
     "12345678-1234-1234-1234-1234567890ac";
-constexpr size_t kMaxPayloadBytes = 320;
+constexpr size_t kMaxPayloadBytes = 380;
 constexpr size_t kMaxRoutePoints = 25;
 constexpr size_t kMaxSideRoadStubs = 6;
 constexpr uint8_t kImuAddressLow = 0x6A;
@@ -20,9 +22,14 @@ constexpr uint8_t kImuAddressHigh = 0x6B;
 constexpr uint8_t kImuWhoAmIRegister = 0x00;
 constexpr uint8_t kImuControl1Register = 0x02;
 constexpr uint8_t kImuAccelControlRegister = 0x03;
+constexpr uint8_t kImuGyroControlRegister = 0x04;
 constexpr uint8_t kImuSensorEnableRegister = 0x08;
 constexpr uint8_t kImuAccelDataRegister = 0x35;
-constexpr uint32_t kReadyFrameIntervalMs = 33;
+constexpr float kImuAccelScaleLsbPerG = 8192.0f;
+constexpr float kImuGyroScaleLsbPerDps = 64.0f;
+constexpr uint32_t kReadyFrameIntervalMs = 40;
+constexpr uint32_t kMinDrawIntervalMs = 33;
+constexpr uint32_t kStaleNavTimeoutMs = 8000;
 constexpr uint32_t kReadyArrowRiseDurationMs = 1600;
 constexpr uint32_t kSlightTurnFlashDurationMs = 1500;
 constexpr uint32_t kSlightTurnFlashIntervalMs = 100;
@@ -31,11 +38,11 @@ constexpr uint8_t kTouchSdaPin = 6;
 constexpr uint8_t kTouchSclPin = 7;
 constexpr uint8_t kTouchResetPin = 13;
 constexpr uint8_t kTouchInterruptPin = 5;
-constexpr uint32_t kTouchPollIntervalMs = 12;
+constexpr uint32_t kTouchPollIntervalMs = 10;
 constexpr uint32_t kShadeIdleTimeoutMs = 5000;
 constexpr uint32_t kTouchDebounceMs = 300;
 constexpr uint32_t kShadeOpenGuardMs = 400;
-constexpr uint32_t kMaximumTapDurationMs = 700;
+constexpr uint32_t kMaximumTapDurationMs = 500;
 constexpr size_t kMaxSmoothedRoutePoints =
     2 + (kMaxRoutePoints - 2) * 9;
 
@@ -63,25 +70,50 @@ struct RouteData {
   size_t pointCount;
   RouteSideRoadStub sideRoadStubs[kMaxSideRoadStubs];
   size_t sideRoadStubCount;
+  char remainingDistance[32];
+  char eta[24];
+  uint8_t progressPct;
+  bool hasMeta;
+  bool rainLockEnabled;
+  bool progressRingEnabled;
+  bool rerouting;
+};
+
+enum DisplayMode {
+  MODE_IDLE,
+  MODE_LEAN_ANGLE,
+  MODE_NAVIGATION
 };
 
 LGFX display;
 LGFX_Sprite frame(&display);
 RouteData route = {};
-char pendingPayload[kMaxPayloadBytes + 1] = {};
-size_t pendingPayloadLength = 0;
-volatile bool needsRedraw = false;
-bool readyScreen = true;
+char rxBuffer[kMaxPayloadBytes + 1] = {};
+size_t rxLength = 0;
+volatile uint32_t rxPacketSeq = 0;
+DisplayMode displayMode = MODE_IDLE;
 bool imuAvailable = false;
 bool accelFilterInitialized = false;
 uint8_t imuAddress = kImuAddressLow;
 float filteredAccelX = 0.0f;
 float filteredAccelY = 0.0f;
+float fusedLeanDegrees = 0.0f;
+float leanAngleDegrees = 0.0f;
+float peakLeftLeanDegrees = 0.0f;
+float peakRightLeanDegrees = 0.0f;
+float gzBias = 0.0f;
+float leanZeroOffset = 0.0f;
+float latestAccelLeanDegrees = 0.0f;
+float latestScreenAy = 0.0f;
+uint8_t leanCalibrationSamples = 0;
+uint8_t leanZeroCalibrationSamples = 0;
 float dotAngle = 1.570796327f;
 float dotVelocity = 0.0f;
 uint32_t startupStartedAtMs = 0;
 uint32_t lastReadyFrameAtMs = 0;
-uint32_t lastPhysicsUpdateAtMs = 0;
+uint32_t lastImuMs = 0;
+uint32_t lastDrawMs = 0;
+uint32_t frameRequestSeq = 0;
 uint32_t flashUntilMs = 0;
 uint32_t lastFlashToggleAtMs = 0;
 bool flashBorderOn = false;
@@ -89,23 +121,41 @@ bool flashedOnAppear = false;
 bool flashedAt100m = false;
 char currentPlaceName[kMaxPayloadBytes + 1] = {};
 uint32_t placeBannerVisibleUntilMs = 0;
-bool wasTouching = false;
+uint32_t infoOverlayVisibleUntilMs = 0;
+uint32_t etaPanelVisibleUntilMs = 0;
+bool touchIsDown = false;
+volatile bool touchIrq = false;
 bool touchStartedInShade = false;
-bool touchOpenedShade = false;
-int touchStartX = 0;
+bool touchStartedInEtaPanel = false;
+bool swipeConsumed = false;
+bool rainLockEnabled = false;
+bool progressRingEnabled = false;
+volatile bool bleConnected = false;
+uint32_t lastNavPacketMs = 0;
+uint32_t lastDynamicFrameAtMs = 0;
+bool lastRenderedBleConnected = false;
+bool lastRenderedStaleState = false;
+int startX = 0;
+int startY = 0;
+int lastX = 0;
+int lastY = 0;
+uint8_t validSampleCount = 0;
 bool shadeOpen = false;
 uint8_t shadeBrightnessPercent = 100;
-int touchStartY = 0;
-int touchCurrentX = 0;
-int touchCurrentY = 0;
-uint8_t lastGestureCode = 0;
-bool gestureBaselineEstablished = false;
 uint32_t lastPlaceTapAtMs = 0;
 uint32_t shadeOpenedAtMs = 0;
 uint32_t shadeVisibleUntilMs = 0;
 uint32_t lastTouchPollMs = 0;
 uint32_t touchStartedAtMs = 0;
 portMUX_TYPE payloadMux = portMUX_INITIALIZER_UNLOCKED;
+
+void IRAM_ATTR onTouchISR() {
+  touchIrq = true;
+}
+
+bool isActiveNavigation() {
+  return displayMode == MODE_NAVIGATION && route.arrow[0] != 'F';
+}
 
 bool parseNumber(const char*& cursor, int maximum, int& value) {
   if (*cursor < '0' || *cursor > '9') {
@@ -174,6 +224,52 @@ void copySanitizedLabel(const char* source, char* destination,
   destination[outputLength] = '\0';
 }
 
+bool parseMeta(const char* source, size_t length, RouteData& parsed) {
+  if (length == 0 || length >= kMaxPayloadBytes) return false;
+  char text[kMaxPayloadBytes + 1] = {};
+  memcpy(text, source, length);
+  char* firstComma = strchr(text, ',');
+  if (firstComma == nullptr) return false;
+  *firstComma = '\0';
+  char* secondComma = strchr(firstComma + 1, ',');
+  if (secondComma == nullptr) return false;
+  *secondComma = '\0';
+  char* thirdComma = strchr(secondComma + 1, ',');
+  if (thirdComma == nullptr) return false;
+  *thirdComma = '\0';
+
+  const char* progressCursor = text;
+  int progress = 0;
+  if (!parseNumber(progressCursor, 100, progress) ||
+      progressCursor == text || *progressCursor != '\0') {
+    return false;
+  }
+  const size_t remainingLength =
+      static_cast<size_t>(secondComma - (firstComma + 1));
+  const size_t etaLength =
+      static_cast<size_t>(thirdComma - (secondComma + 1));
+  const char* flags = thirdComma + 1;
+  if (remainingLength == 0 || remainingLength >= sizeof(parsed.remainingDistance) ||
+      etaLength == 0 || etaLength >= sizeof(parsed.eta) ||
+      strlen(flags) != 6 || flags[0] != 'R' ||
+      (flags[1] != '0' && flags[1] != '1') || flags[2] != 'P' ||
+      (flags[3] != '0' && flags[3] != '1') || flags[4] != 'A' ||
+      (flags[5] != '0' && flags[5] != '1')) {
+    return false;
+  }
+
+  memcpy(parsed.remainingDistance, firstComma + 1, remainingLength);
+  parsed.remainingDistance[remainingLength] = '\0';
+  memcpy(parsed.eta, secondComma + 1, etaLength);
+  parsed.eta[etaLength] = '\0';
+  parsed.progressPct = static_cast<uint8_t>(progress);
+  parsed.hasMeta = true;
+  parsed.rainLockEnabled = flags[1] == '1';
+  parsed.progressRingEnabled = flags[3] == '1';
+  parsed.rerouting = flags[5] == '1';
+  return true;
+}
+
 bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
   if (length == 0 || length > kMaxPayloadBytes) {
     return false;
@@ -199,6 +295,12 @@ bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
   char* thirdSeparator = strchr(secondSeparator + 1, '|');
   char* fourthSeparator =
       thirdSeparator == nullptr ? nullptr : strchr(thirdSeparator + 1, '|');
+  char* fifthSeparator =
+      fourthSeparator == nullptr ? nullptr : strchr(fourthSeparator + 1, '|');
+  if (fifthSeparator != nullptr &&
+      strchr(fifthSeparator + 1, '|') != nullptr) {
+    return false;
+  }
 
   const size_t distanceLength =
       static_cast<size_t>(secondSeparator - (firstSeparator + 1));
@@ -253,7 +355,9 @@ bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
 
   if (fourthSeparator != nullptr) {
     cursor = fourthSeparator + 1;
-    while (cursor < text + length && *cursor != '\0') {
+    const char* stubsEnd =
+        fifthSeparator == nullptr ? text + length : fifthSeparator;
+    while (cursor < stubsEnd && *cursor != '\0') {
       if (candidate.sideRoadStubCount >= kMaxSideRoadStubs) return false;
       RouteSideRoadStub& stub =
           candidate.sideRoadStubs[candidate.sideRoadStubCount];
@@ -263,11 +367,18 @@ bool parsePacket(const char* packet, size_t length, RouteData& parsed) {
       ++cursor;
       if (!parseNumber(cursor, 359, stub.angle)) return false;
       ++candidate.sideRoadStubCount;
-      if (cursor >= text + length || *cursor == '\0') break;
+      if (cursor >= stubsEnd || *cursor == '\0') break;
       if (*cursor != ';') return false;
       ++cursor;
-      if (cursor >= text + length || *cursor == '\0') return false;
+      if (cursor >= stubsEnd || *cursor == '\0') return false;
     }
+  }
+
+  if (fifthSeparator != nullptr &&
+      !parseMeta(fifthSeparator + 1,
+                 static_cast<size_t>(text + length - (fifthSeparator + 1)),
+                 candidate)) {
+    return false;
   }
 
   const bool isArrival = candidate.arrow[0] == 'F';
@@ -330,7 +441,6 @@ void drawSegment(int x0, int y0, int x1, int y1, uint16_t color) {
 bool appendSmoothedRoutePoint(SmoothedRoutePoint* points, size_t& count,
                               float x, float y) {
   if (count >= kMaxSmoothedRoutePoints) {
-    Serial.println("Route smoothing point buffer overflow");
     return false;
   }
   points[count++] = {x, y};
@@ -633,6 +743,81 @@ void drawReadyScreen() {
   frame.setTextDatum(TL_DATUM);
 }
 
+void drawLeanAngleMode() {
+  const uint16_t track = frame.color565(42, 48, 56);
+  const float magnitude = fabsf(leanAngleDegrees);
+  const uint16_t leanColor = magnitude > 35.0f
+      ? frame.color565(255, 35, 35)
+      : magnitude > 20.0f ? frame.color565(255, 175, 0)
+                          : frame.color565(0, 230, 118);
+  constexpr float radius = 105.0f;
+  for (int angle = -55; angle < 55; ++angle) {
+    const float firstRadians = angle * 3.14159265f / 180.0f;
+    const float secondRadians = (angle + 1) * 3.14159265f / 180.0f;
+    const int x0 = static_cast<int>(lroundf(120.0f + radius * sinf(firstRadians)));
+    const int y0 = static_cast<int>(lroundf(120.0f - radius * cosf(firstRadians)));
+    const int x1 = static_cast<int>(lroundf(120.0f + radius * sinf(secondRadians)));
+    const int y1 = static_cast<int>(lroundf(120.0f - radius * cosf(secondRadians)));
+    frame.drawWideLine(x0, y0, x1, y1, 5.0f, track);
+  }
+
+  const float endAngle = constrain(leanAngleDegrees, -55.0f, 55.0f);
+  const int direction = endAngle < 0.0f ? -1 : 1;
+  for (float angle = 0.0f; direction * angle < direction * endAngle;
+       angle += direction) {
+    const float nextAngle = direction * (fabsf(angle) + 1.0f);
+    const float firstRadians = angle * 3.14159265f / 180.0f;
+    const float secondRadians = nextAngle * 3.14159265f / 180.0f;
+    const int x0 = static_cast<int>(lroundf(120.0f + radius * sinf(firstRadians)));
+    const int y0 = static_cast<int>(lroundf(120.0f - radius * cosf(firstRadians)));
+    const int x1 = static_cast<int>(lroundf(120.0f + radius * sinf(secondRadians)));
+    const int y1 = static_cast<int>(lroundf(120.0f - radius * cosf(secondRadians)));
+    frame.drawWideLine(x0, y0, x1, y1, 5.0f, leanColor);
+  }
+
+  for (int tick = -50; tick <= 50; tick += 10) {
+    const float radians = tick * 3.14159265f / 180.0f;
+    const int x0 = static_cast<int>(lroundf(120.0f + 99.0f * sinf(radians)));
+    const int y0 = static_cast<int>(lroundf(120.0f - 99.0f * cosf(radians)));
+    const int x1 = static_cast<int>(lroundf(120.0f + 111.0f * sinf(radians)));
+    const int y1 = static_cast<int>(lroundf(120.0f - 111.0f * cosf(radians)));
+    frame.drawLine(x0, y0, x1, y1, 0xFFFF);
+  }
+
+  const float leftRadians = -peakLeftLeanDegrees * 3.14159265f / 180.0f;
+  const float rightRadians = peakRightLeanDegrees * 3.14159265f / 180.0f;
+  frame.fillCircle(
+      static_cast<int>(lroundf(120.0f + radius * sinf(leftRadians))),
+      static_cast<int>(lroundf(120.0f - radius * cosf(leftRadians))), 4,
+      frame.color565(0, 210, 255));
+  frame.fillCircle(
+      static_cast<int>(lroundf(120.0f + radius * sinf(rightRadians))),
+      static_cast<int>(lroundf(120.0f - radius * cosf(rightRadians))), 4,
+      frame.color565(0, 210, 255));
+
+  const int displayedAngle = static_cast<int>(lroundf(magnitude));
+  char angleText[8];
+  snprintf(angleText, sizeof(angleText), "%d%c", displayedAngle, 0xB0);
+  frame.setTextDatum(MC_DATUM);
+  frame.setTextColor(0xFFFF);
+  frame.setTextSize(5);
+  frame.drawString(angleText, 119, 110);
+  frame.drawString(angleText, 120, 110);
+  frame.drawString(angleText, 121, 110);
+  frame.setTextColor(leanColor);
+  frame.setTextSize(2);
+  frame.drawString(
+      magnitude < 1.0f ? "UPRIGHT" : (leanAngleDegrees < 0.0f ? "L" : "R"),
+      120, 151);
+  frame.setTextSize(1);
+  frame.setTextColor(0xBDF7);
+  char peaks[32];
+  snprintf(peaks, sizeof(peaks), "MAX L %.0f   MAX R %.0f",
+           peakLeftLeanDegrees, peakRightLeanDegrees);
+  frame.drawString(peaks, 120, 193);
+  frame.setTextDatum(TL_DATUM);
+}
+
 void fitTextToWidth(const char* source, char* output, size_t outputSize,
                     int maxWidth) {
   size_t outputLength = 0;
@@ -757,18 +942,54 @@ void drawArrivalScreen() {
 
 void drawPlaceBanner() {
   if (shadeOpen) return;
-  if (currentPlaceName[0] == '\0' ||
-      static_cast<int32_t>(placeBannerVisibleUntilMs - millis()) <= 0) {
+  const uint32_t now = millis();
+  const bool infoVisible =
+      static_cast<int32_t>(infoOverlayVisibleUntilMs - now) > 0;
+  const bool placeVisible =
+      static_cast<int32_t>(placeBannerVisibleUntilMs - now) > 0;
+  if (!infoVisible && !placeVisible) {
     return;
   }
 
-  frame.fillRoundRect(12, 115, 100, 25, 8, 0x0841);
-  frame.drawRoundRect(12, 115, 100, 25, 8, 0x07FF);
-  frame.setTextSize(1);
-  frame.setTextColor(0xFFFF, 0x0841);
-  char visibleName[kMaxPayloadBytes + 1];
-  fitTextToWidth(currentPlaceName, visibleName, sizeof(visibleName), 82);
-  frame.drawString(visibleName, 20, 122);
+  if (currentPlaceName[0] != '\0') {
+    frame.fillRoundRect(10, 106, 96, 28, 8, 0x0841);
+    frame.drawRoundRect(10, 106, 96, 28, 8, 0x07FF);
+    frame.setTextSize(1);
+    frame.setTextColor(0xFFFF, 0x0841);
+    char visibleName[kMaxPayloadBytes + 1];
+    fitTextToWidth(currentPlaceName, visibleName, sizeof(visibleName), 80);
+    frame.drawString(visibleName, 17, 116);
+  }
+
+  if (infoVisible) {
+    const char* remDistText = route.remainingDistance[0] == '\0'
+        ? "--"
+        : route.remainingDistance;
+    frame.setTextSize(2);
+    const int distW = frame.textWidth(remDistText);
+    const int distH = frame.fontHeight();
+    frame.setTextSize(1);
+    const int subW = frame.textWidth("to go");
+    const int subH = frame.fontHeight();
+    const int padX = 10;
+    const int pillW = (distW > subW ? distW : subW) + padX * 2;
+    const int pillH = distH + subH + 14;
+    const int pillRight = 226;
+    const int pillX = pillRight - pillW;
+    const int pillY = 120 - pillH / 2;
+    const int centerX = pillX + pillW / 2;
+
+    frame.fillRoundRect(pillX, pillY, pillW, pillH, 8, 0x0841);
+    frame.drawRoundRect(pillX, pillY, pillW, pillH, 8, 0x07FF);
+    frame.setTextDatum(MC_DATUM);
+    frame.setTextSize(2);
+    frame.setTextColor(0xFFFF, 0x0841);
+    frame.drawString(remDistText, centerX, pillY + 7 + distH / 2);
+    frame.setTextSize(1);
+    frame.setTextColor(0xBDF7, 0x0841);
+    frame.drawString("to go", centerX, pillY + 7 + distH + subH / 2);
+    frame.setTextDatum(TL_DATUM);
+  }
 }
 
 void drawBrightnessShade() {
@@ -814,12 +1035,103 @@ void drawSlightTurnFlashBorder() {
   }
 }
 
-void renderFrame() {
+void drawProgressRing() {
+  if (!isActiveNavigation() || !progressRingEnabled ||
+      route.progressPct == 0) {
+    return;
+  }
+  const float sweepDegrees = route.progressPct * 3.6f;
+  const int steps = static_cast<int>(ceilf(sweepDegrees));
+  for (int radius = 117; radius <= 119; ++radius) {
+    int previousX = 120;
+    int previousY = 120 + radius;
+    for (int step = 1; step <= steps; ++step) {
+      const float angle = 90.0f + sweepDegrees * step / steps;
+      const float radians = angle * 3.14159265f / 180.0f;
+      const int x = static_cast<int>(lroundf(120.0f + radius * cosf(radians)));
+      const int y = static_cast<int>(lroundf(120.0f + radius * sinf(radians)));
+      frame.drawLine(previousX, previousY, x, y, 0xFFFF);
+      previousX = x;
+      previousY = y;
+    }
+  }
+}
+
+void drawReroutingPulse(uint32_t now) {
+  if (!isActiveNavigation() || !route.rerouting) return;
+  const float phase = now * 0.004f;
+  const float brightness = 0.30f + 0.70f * (0.5f + 0.5f * sinf(phase));
+  const uint16_t amber = frame.color565(
+      static_cast<uint8_t>(255.0f * brightness),
+      static_cast<uint8_t>(175.0f * brightness), 0);
+  for (int radius = 116; radius <= 120; ++radius) {
+    frame.drawCircle(120, 120, radius, amber);
+  }
+}
+
+void drawEtaPanel(uint32_t now) {
+  if (rainLockEnabled || !isActiveNavigation() ||
+      static_cast<int32_t>(etaPanelVisibleUntilMs - now) <= 0) {
+    return;
+  }
+  const uint16_t cyan = frame.color565(0, 225, 255);
+  frame.fillRoundRect(30, 71, 180, 104, 16, 0x0841);
+  frame.drawRoundRect(30, 71, 180, 104, 16, cyan);
+  frame.setTextDatum(MC_DATUM);
+  frame.setTextColor(0xFFFF, 0x0841);
+  frame.setTextSize(2);
+  char etaLine[32];
+  snprintf(etaLine, sizeof(etaLine), "ETA %s",
+           route.eta[0] == '\0' ? "--" : route.eta);
+  frame.drawString(etaLine, 120, 103);
+  frame.setTextColor(cyan, 0x0841);
+  frame.setTextSize(1);
+  char progressText[32];
+  snprintf(progressText, sizeof(progressText), "%u%% completed",
+           static_cast<unsigned int>(route.progressPct));
+  frame.drawString(progressText, 120, 128);
+  frame.drawRoundRect(52, 144, 136, 10, 5, 0xFFFF);
+  const int fillWidth = static_cast<int>(
+      (132.0f * route.progressPct) / 100.0f);
+  if (fillWidth > 0) {
+    frame.fillRoundRect(54, 146, fillWidth, 6, 3, cyan);
+  }
+  frame.setTextDatum(TL_DATUM);
+}
+
+bool isNavigationStale(uint32_t now) {
+  return isActiveNavigation() &&
+      (!bleConnected ||
+       (now > lastNavPacketMs &&
+        (now - lastNavPacketMs) > kStaleNavTimeoutMs));
+}
+
+void drawReconnectIndicator(uint32_t now) {
+  if (!isNavigationStale(now)) {
+    return;
+  }
+  const uint16_t amber = frame.color565(255, 175, 0);
+  frame.fillRoundRect(55, 174, 130, 26, 8, 0x0841);
+  frame.drawRoundRect(55, 174, 130, 26, 8, amber);
+  frame.setTextDatum(MC_DATUM);
+  frame.setTextSize(1);
+  frame.setTextColor(0xFFFF, 0x0841);
+  frame.drawString("RECONNECTING...", 120, 187);
+  frame.setTextDatum(TL_DATUM);
+}
+
+void drawFrame() {
   frame.fillScreen(0x0000);
   frame.setClipRect(0, 0, 240, 240);
 
-  if (readyScreen) {
+  if (displayMode == MODE_IDLE) {
     drawReadyScreen();
+  } else if (displayMode == MODE_LEAN_ANGLE) {
+    if (rainLockEnabled) {
+      drawReadyScreen();
+    } else {
+      drawLeanAngleMode();
+    }
   } else if (route.arrow[0] == 'F') {
     drawArrivalScreen();
   } else {
@@ -840,12 +1152,21 @@ void renderFrame() {
     const int distanceX =
         (240 - static_cast<int>(frame.textWidth(route.distance))) / 2;
     frame.drawString(route.distance, distanceX, 62);
-    drawPlaceBanner();
   }
+  if (displayMode == MODE_NAVIGATION) drawPlaceBanner();
 
+  const uint32_t now = millis();
   drawBrightnessShade();
+  drawEtaPanel(now);
+  drawReconnectIndicator(now);
+  drawProgressRing();
+  drawReroutingPulse(now);
   drawSlightTurnFlashBorder();
   frame.pushSprite(0, 0);
+}
+
+void renderFrame() {
+  ++frameRequestSeq;
 }
 
 void updateSlightTurnFlashAnimation(uint32_t now) {
@@ -866,22 +1187,30 @@ class RouteCharacteristicCallbacks : public NimBLECharacteristicCallbacks {
     const std::string value = characteristic->getValue();
     if (value.empty() || value.size() > kMaxPayloadBytes ||
         value.find('\0') != std::string::npos) {
-      Serial.println("BLE packet rejected: invalid length or embedded NUL");
       return;
     }
 
     portENTER_CRITICAL(&payloadMux);
-    memcpy(pendingPayload, value.data(), value.size());
-    pendingPayload[value.size()] = '\0';
-    pendingPayloadLength = value.size();
-    needsRedraw = true;
+    memcpy(rxBuffer, value.data(), value.size());
+    rxBuffer[value.size()] = '\0';
+    rxLength = value.size();
+    ++rxPacketSeq;
     portEXIT_CRITICAL(&payloadMux);
   }
 };
 
 class RouteServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* server,
+                 ble_gap_conn_desc* desc) override {
+    bleConnected = true;
+    if (desc != nullptr) {
+      server->updateConnParams(desc->conn_handle, 12, 24, 0, 400);
+    }
+  }
+
   void onDisconnect(NimBLEServer* server) override {
     (void)server;
+    bleConnected = false;
     NimBLEDevice::startAdvertising();
   }
 };
@@ -917,45 +1246,34 @@ void initializeTouch() {
   delay(50);
   pinMode(kTouchInterruptPin, INPUT_PULLUP);
   Wire.begin(kTouchSdaPin, kTouchSclPin, 400000);
+  Wire.setTimeOut(15);
+  touchIrq = digitalRead(kTouchInterruptPin) == LOW;
+  attachInterrupt(
+      digitalPinToInterrupt(kTouchInterruptPin), onTouchISR, FALLING);
 }
 
 struct TouchSample {
   uint8_t fingerCount;
-  uint8_t gestureCode;
   int x;
   int y;
 };
 
-bool readTouchRegister(uint8_t registerAddress, uint8_t* output,
-                       size_t outputLength) {
+bool readTouchSample(TouchSample& sample) {
   Wire.beginTransmission(kTouchAddress);
-  Wire.write(registerAddress);
-  if (Wire.endTransmission(false) != 0) return false;
+  Wire.write(0x02);
+  if (Wire.endTransmission() != 0) return false;
   const uint8_t received = Wire.requestFrom(
-      static_cast<uint8_t>(kTouchAddress),
-      static_cast<uint8_t>(outputLength));
-  if (received != outputLength) return false;
-  for (size_t index = 0; index < outputLength; ++index) {
+      static_cast<uint8_t>(kTouchAddress), static_cast<uint8_t>(6));
+  if (received != 6) return false;
+  uint8_t data[6] = {};
+  for (size_t index = 0; index < sizeof(data); ++index) {
     const int value = Wire.read();
     if (value < 0) return false;
-    output[index] = static_cast<uint8_t>(value);
+    data[index] = static_cast<uint8_t>(value);
   }
-  return true;
-}
-
-bool readTouchSample(TouchSample& sample) {
-  uint8_t fingerCount = 0;
-  uint8_t gestureCode = 0;
-  uint8_t coordinates[4] = {};
-  if (!readTouchRegister(0x02, &fingerCount, 1) ||
-      !readTouchRegister(0x01, &gestureCode, 1) ||
-      !readTouchRegister(0x03, coordinates, sizeof(coordinates))) {
-    return false;
-  }
-  sample.fingerCount = fingerCount & 0x0F;
-  sample.gestureCode = gestureCode;
-  sample.x = ((coordinates[0] & 0x0F) << 8) | coordinates[1];
-  sample.y = ((coordinates[2] & 0x0F) << 8) | coordinates[3];
+  sample.fingerCount = data[0] & 0x0F;
+  sample.x = ((data[1] & 0x0F) << 8) | data[2];
+  sample.y = ((data[3] & 0x0F) << 8) | data[4];
   return true;
 }
 
@@ -1001,7 +1319,8 @@ bool initializeImu() {
 
   if (!writeImuRegister(kImuControl1Register, 0x40) ||
       !writeImuRegister(kImuAccelControlRegister, 0x15) ||
-      !writeImuRegister(kImuSensorEnableRegister, 0x01)) {
+      !writeImuRegister(kImuGyroControlRegister, 0x55) ||
+      !writeImuRegister(kImuSensorEnableRegister, 0x03)) {
     Serial.println("QMI8658 initialization failed; gravity marker will stay fixed");
     return false;
   }
@@ -1011,7 +1330,7 @@ bool initializeImu() {
 
 void updateIdleMotion() {
   if (!imuAvailable) return;
-  uint8_t data[6] = {};
+  uint8_t data[12] = {};
   if (!readImuRegisters(imuAddress, kImuAccelDataRegister, data,
                         sizeof(data))) {
     return;
@@ -1023,8 +1342,11 @@ void updateIdleMotion() {
   const int16_t rawY = static_cast<int16_t>(
       static_cast<uint16_t>(data[2]) |
       (static_cast<uint16_t>(data[3]) << 8));
-  const float accelX = rawX / 8192.0f;
-  const float accelY = rawY / 8192.0f;
+  const int16_t rawGyroZ = static_cast<int16_t>(
+      static_cast<uint16_t>(data[10]) |
+      (static_cast<uint16_t>(data[11]) << 8));
+  const float accelX = rawX / kImuAccelScaleLsbPerG;
+  const float accelY = rawY / kImuAccelScaleLsbPerG;
   if (!accelFilterInitialized) {
     filteredAccelX = accelX;
     filteredAccelY = accelY;
@@ -1038,9 +1360,57 @@ void updateIdleMotion() {
   const float screenAx = filteredAccelY;
   const float screenAy = -filteredAccelX;
   const uint32_t now = millis();
-  const float dt = fminf((now - lastPhysicsUpdateAtMs) / 1000.0f, 0.05f);
-  lastPhysicsUpdateAtMs = now;
-  if (dt <= 0.0f) return;
+  float dt = static_cast<float>(now - lastImuMs) / 1000.0f;
+  dt = constrain(dt, 0.001f, 0.05f);
+  lastImuMs = now;
+
+  const float accelLeanDeg =
+      atan2f(screenAx, fabsf(screenAy) + 0.001f) * 57.29578f;
+  latestAccelLeanDegrees = accelLeanDeg * LEAN_DIR_SIGN;
+  latestScreenAy = screenAy;
+
+  if (displayMode == MODE_LEAN_ANGLE && !rainLockEnabled) {
+    const float rawGyroRollDps =
+        static_cast<float>(rawGyroZ) / kImuGyroScaleLsbPerDps;
+    if (leanCalibrationSamples < 20) {
+      const float sampleCount =
+          static_cast<float>(leanCalibrationSamples + 1);
+      gzBias += (rawGyroRollDps - gzBias) / sampleCount;
+      if (screenAy > 0.25f) {
+        const float zeroSampleCount =
+            static_cast<float>(leanZeroCalibrationSamples + 1);
+        leanZeroOffset +=
+            (latestAccelLeanDegrees - leanZeroOffset) / zeroSampleCount;
+        if (leanZeroCalibrationSamples < UINT8_MAX) {
+          ++leanZeroCalibrationSamples;
+        }
+      }
+      ++leanCalibrationSamples;
+    }
+
+    const float gyroRollDps =
+        (rawGyroRollDps - gzBias) * LEAN_DIR_SIGN;
+    const float gyroPredictedLean = fusedLeanDegrees + gyroRollDps * dt;
+    if (screenAy > 0.25f) {
+      const float correctedAccelLean =
+          latestAccelLeanDegrees - leanZeroOffset;
+      fusedLeanDegrees =
+          0.90f * gyroPredictedLean + 0.10f * correctedAccelLean;
+    } else {
+      fusedLeanDegrees = gyroPredictedLean;
+    }
+    fusedLeanDegrees = constrain(fusedLeanDegrees, -60.0f, 60.0f);
+    if (fabsf(fusedLeanDegrees) < 1.5f) fusedLeanDegrees = 0.0f;
+    leanAngleDegrees += (fusedLeanDegrees - leanAngleDegrees) * 0.25f;
+    if (fabsf(leanAngleDegrees) < 1.5f) leanAngleDegrees = 0.0f;
+    leanAngleDegrees = constrain(leanAngleDegrees, -60.0f, 60.0f);
+    if (leanAngleDegrees < 0.0f) {
+      peakLeftLeanDegrees =
+          fmaxf(peakLeftLeanDegrees, fabsf(leanAngleDegrees));
+    } else {
+      peakRightLeanDegrees = fmaxf(peakRightLeanDegrees, leanAngleDegrees);
+    }
+  }
 
   const float gravityAngle = atan2f(screenAy, screenAx);
   const float gravityMagnitude = hypotf(screenAx, screenAy);
@@ -1051,8 +1421,7 @@ void updateIdleMotion() {
 }
 
 bool validTouchCoordinates(const TouchSample& sample) {
-  return sample.x >= 0 && sample.x <= 239 &&
-         sample.y >= 0 && sample.y <= 239;
+  return sample.x < 240 && sample.y < 240;
 }
 
 void openBrightnessShade(uint32_t now) {
@@ -1079,81 +1448,156 @@ void updateBrightnessFromTouch(int x, uint32_t now) {
   renderFrame();
 }
 
-void handleTouchRelease(const TouchSample& sample, uint32_t now) {
-  const int movementX = touchCurrentX - touchStartX;
-  const int movementY = touchCurrentY - touchStartY;
+void enterLeanAngleMode() {
+  displayMode = MODE_LEAN_ANGLE;
+  leanCalibrationSamples = 0;
+  leanZeroCalibrationSamples = 0;
+  gzBias = 0.0f;
+  leanZeroOffset = 0.0f;
+  fusedLeanDegrees = 0.0f;
+  leanAngleDegrees = 0.0f;
+  peakLeftLeanDegrees = 0.0f;
+  peakRightLeanDegrees = 0.0f;
+  lastImuMs = millis();
+}
+
+void handleTouchRelease(uint32_t now) {
+  const int movementX = lastX - startX;
+  const int movementY = lastY - startY;
   const float totalMovement =
-      sqrtf(static_cast<float>(movementX * movementX + movementY * movementY));
-  const int deltaY = touchCurrentY - touchStartY;
-  const bool swipeDown = touchStartY < 70 && deltaY > 35;
-  const bool swipeUp = deltaY < -35;
-  const bool openedByThisGesture = touchOpenedShade;
+      hypotf(static_cast<float>(movementX), static_cast<float>(movementY));
+  const int deltaY = lastY - startY;
+  const bool cleanTap =
+      validSampleCount >= 1 && totalMovement < 22.0f &&
+      now - touchStartedAtMs < kMaximumTapDurationMs;
+  const bool consumedGesture = swipeConsumed;
   const bool startedInShade = touchStartedInShade;
-  wasTouching = false;
+  const bool startedInEtaPanel = touchStartedInEtaPanel;
+  touchIsDown = false;
+  validSampleCount = 0;
   touchStartedInShade = false;
-  touchOpenedShade = false;
+  touchStartedInEtaPanel = false;
 
   if (shadeOpen) {
-    if (openedByThisGesture || now - shadeOpenedAtMs < kShadeOpenGuardMs) return;
-    if (swipeUp ||
-        (totalMovement < 15.0f && touchCurrentY > 125 &&
-         sample.fingerCount == 0)) {
+    if (!startedInShade || now - shadeOpenedAtMs < kShadeOpenGuardMs) return;
+    if (deltaY <= -35 || (cleanTap && lastY > 135)) {
       closeBrightnessShade();
     }
     return;
   }
 
-  if (startedInShade || swipeDown || swipeUp ||
-      sample.gestureCode == 0x01 || sample.gestureCode == 0x02) {
+  if (startedInShade || startedInEtaPanel || consumedGesture || !cleanTap ||
+      now - touchStartedAtMs >= kMaximumTapDurationMs ||
+      (lastPlaceTapAtMs != 0 &&
+       now - lastPlaceTapAtMs < kTouchDebounceMs)) {
     return;
   }
-  if (totalMovement < 15.0f &&
-      now - touchStartedAtMs <= kMaximumTapDurationMs &&
-      (lastPlaceTapAtMs == 0 ||
-       now - lastPlaceTapAtMs >= kTouchDebounceMs) &&
-      currentPlaceName[0] != '\0') {
+  if (displayMode == MODE_LEAN_ANGLE && !rainLockEnabled) {
+    peakLeftLeanDegrees = 0.0f;
+    peakRightLeanDegrees = 0.0f;
+    leanZeroOffset =
+        latestScreenAy > 0.25f ? latestAccelLeanDegrees : 0.0f;
+    fusedLeanDegrees = 0.0f;
+    leanAngleDegrees = 0.0f;
+    leanCalibrationSamples = 20;
+    leanZeroCalibrationSamples = 20;
     lastPlaceTapAtMs = now;
-    placeBannerVisibleUntilMs = now + 5000;
+    renderFrame();
+  } else if (displayMode == MODE_NAVIGATION && !rainLockEnabled &&
+             !shadeOpen &&
+             static_cast<int32_t>(etaPanelVisibleUntilMs - now) <= 0) {
+    lastPlaceTapAtMs = now;
+    infoOverlayVisibleUntilMs = now + 5000;
+    if (currentPlaceName[0] != '\0') {
+      placeBannerVisibleUntilMs = now + 5000;
+    }
     renderFrame();
   }
 }
 
-void handleTouch() {
+void pollTouch() {
+  if (rainLockEnabled) {
+    touchIsDown = false;
+    touchIrq = false;
+    validSampleCount = 0;
+    touchStartedInShade = false;
+    touchStartedInEtaPanel = false;
+    return;
+  }
+  const bool irqTriggered = touchIrq;
+  if (!irqTriggered && !touchIsDown) return;
   const uint32_t now = millis();
-  if (now - lastTouchPollMs < kTouchPollIntervalMs) return;
+  if (!irqTriggered && now - lastTouchPollMs < kTouchPollIntervalMs) return;
   lastTouchPollMs = now;
+  touchIrq = false;
 
   TouchSample sample = {};
-  if (!readTouchSample(sample)) return;
-  if (!gestureBaselineEstablished) {
-    lastGestureCode = sample.gestureCode;
-    gestureBaselineEstablished = true;
+  if (!readTouchSample(sample)) {
+    touchIsDown = false;
+    validSampleCount = 0;
+    touchStartedInShade = false;
+    touchStartedInEtaPanel = false;
+    return;
   }
-  const bool newGesture = sample.gestureCode != 0 &&
-      sample.gestureCode != lastGestureCode;
-  lastGestureCode = sample.gestureCode;
-  const bool touching =
-      sample.fingerCount > 0 && validTouchCoordinates(sample);
+  const bool touching = sample.fingerCount == 1 &&
+      validTouchCoordinates(sample);
 
   if (touching) {
-    touchCurrentX = sample.x;
-    touchCurrentY = sample.y;
-    if (!wasTouching) {
-      wasTouching = true;
-      touchStartX = sample.x;
-      touchStartY = sample.y;
+    if (!touchIsDown) {
+      touchIsDown = true;
+      startX = sample.x;
+      startY = sample.y;
+      lastX = sample.x;
+      lastY = sample.y;
+      validSampleCount = 1;
+      swipeConsumed = false;
       touchStartedAtMs = now;
       touchStartedInShade = shadeOpen;
-      touchOpenedShade = false;
+      touchStartedInEtaPanel =
+          static_cast<int32_t>(etaPanelVisibleUntilMs - now) > 0;
+    } else {
+      if (validSampleCount < UINT8_MAX) ++validSampleCount;
+      lastX = sample.x;
+      lastY = sample.y;
     }
 
-    const bool downwardSwipe =
-        touchStartY < 70 && sample.y - touchStartY > 35;
-    if (!shadeOpen &&
-        (downwardSwipe || (newGesture && sample.gestureCode == 0x01))) {
+    const int dy = sample.y - startY;
+    const int dx = abs(sample.x - startX);
+    const int horizontalDelta = startX - sample.x;
+    const int verticalDelta = abs(sample.y - startY);
+    const bool rightToLeft = validSampleCount >= 3 && startX >= 155 &&
+        horizontalDelta >= 45 &&
+        horizontalDelta > verticalDelta * 1.5f;
+    const bool leftToRight = validSampleCount >= 3 && startX <= 85 &&
+        -horizontalDelta >= 45 &&
+        -horizontalDelta > verticalDelta * 1.5f;
+
+    if (!swipeConsumed &&
+        ((displayMode == MODE_LEAN_ANGLE &&
+          (rightToLeft || leftToRight)) ||
+         (displayMode == MODE_IDLE && rightToLeft))) {
+      if (displayMode == MODE_LEAN_ANGLE) {
+        displayMode = MODE_IDLE;
+      } else {
+        enterLeanAngleMode();
+      }
+      swipeConsumed = true;
+      renderFrame();
+    } else if (!swipeConsumed && isActiveNavigation() && !shadeOpen &&
+               (rightToLeft || leftToRight)) {
+      if (static_cast<int32_t>(etaPanelVisibleUntilMs - now) > 0) {
+        etaPanelVisibleUntilMs = 0;
+      } else if (rightToLeft) {
+        etaPanelVisibleUntilMs = now + 3000;
+      }
+      swipeConsumed = true;
+      renderFrame();
+    }
+
+    if (!shadeOpen && !swipeConsumed && validSampleCount >= 3 &&
+        startY <= 55 && dy >= 45 && dy > dx * 1.5f) {
       openBrightnessShade(now);
-      touchOpenedShade = true;
-      touchStartedInShade = true;
+      swipeConsumed = true;
     }
     if (shadeOpen) {
       shadeVisibleUntilMs = now + kShadeIdleTimeoutMs;
@@ -1164,18 +1608,64 @@ void handleTouch() {
     return;
   }
 
-  if (sample.fingerCount == 0 && wasTouching) {
-    handleTouchRelease(sample, now);
-  } else if (sample.fingerCount == 0 && !wasTouching) {
-    if (newGesture && sample.gestureCode == 0x01 && !shadeOpen) {
-      openBrightnessShade(now);
-    } else if (
-        newGesture && sample.gestureCode == 0x02 && shadeOpen &&
-        now - shadeOpenedAtMs >= kShadeOpenGuardMs
-    ) {
-      closeBrightnessShade();
-    }
+  if (!touching && touchIsDown) {
+    handleTouchRelease(now);
   }
+}
+
+void applyDisplayConfig(bool rainLock, bool progressRing) {
+  const bool rainLockJustEnabled = !rainLockEnabled && rainLock;
+  rainLockEnabled = rainLock;
+  progressRingEnabled = progressRing;
+  if (rainLockJustEnabled) {
+    shadeOpen = false;
+    shadeVisibleUntilMs = 0;
+    infoOverlayVisibleUntilMs = 0;
+    etaPanelVisibleUntilMs = 0;
+    touchIsDown = false;
+    validSampleCount = 0;
+    touchStartedInShade = false;
+    touchStartedInEtaPanel = false;
+  }
+  renderFrame();
+}
+
+bool handleControlPacket(const char* packet, size_t length) {
+  if (length == 4 && memcmp(packet, "IDLE", 4) == 0) {
+    displayMode = MODE_IDLE;
+    route = {};
+    currentPlaceName[0] = '\0';
+    placeBannerVisibleUntilMs = 0;
+    infoOverlayVisibleUntilMs = 0;
+    etaPanelVisibleUntilMs = 0;
+    shadeOpen = false;
+    shadeVisibleUntilMs = 0;
+    touchIsDown = false;
+    validSampleCount = 0;
+    swipeConsumed = false;
+    touchStartedInShade = false;
+    touchStartedInEtaPanel = false;
+    flashUntilMs = 0;
+    lastFlashToggleAtMs = 0;
+    flashBorderOn = false;
+    flashedOnAppear = false;
+    flashedAt100m = false;
+    lastNavPacketMs = 0;
+    lastRenderedStaleState = false;
+    renderFrame();
+    return true;
+  }
+
+  if (length >= 3 && memcmp(packet, "CFG", 3) == 0) {
+    if (length != 9 || memcmp(packet, "CFG|R", 5) != 0 ||
+        (packet[5] != '0' && packet[5] != '1') || packet[6] != '|' ||
+        packet[7] != 'P' || (packet[8] != '0' && packet[8] != '1')) {
+      return true;
+    }
+    applyDisplayConfig(packet[5] == '1', packet[8] == '1');
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -1198,62 +1688,129 @@ void setup() {
   imuAvailable = initializeImu();
   startupStartedAtMs = millis();
   lastReadyFrameAtMs = startupStartedAtMs;
-  lastPhysicsUpdateAtMs = startupStartedAtMs;
+  lastImuMs = startupStartedAtMs;
   renderFrame();
   initializeBle();
 }
 
 void loop() {
-  handleTouch();
+  pollTouch();
 
-  char packet[kMaxPayloadBytes + 1];
+  static uint32_t parsedPacketSeq = 0;
+  static uint32_t renderedPacketSeq = 0;
+  static uint32_t renderedFrameRequestSeq = 0;
+
+  char activeBuffer[kMaxPayloadBytes + 1] = {};
   size_t packetLength = 0;
   bool hasPacket = false;
+  uint32_t currentPacketSeq = 0;
 
   portENTER_CRITICAL(&payloadMux);
-  if (needsRedraw) {
-    packetLength = pendingPayloadLength;
-    memcpy(packet, pendingPayload, packetLength + 1);
-    needsRedraw = false;
+  currentPacketSeq = rxPacketSeq;
+  if (currentPacketSeq != parsedPacketSeq) {
+    packetLength = rxLength;
+    memcpy(activeBuffer, rxBuffer, packetLength + 1);
+    parsedPacketSeq = currentPacketSeq;
     hasPacket = true;
   }
   portEXIT_CRITICAL(&payloadMux);
 
+  const uint32_t now = millis();
   if (hasPacket) {
+    lastNavPacketMs = now;
     RouteData parsed = {};
-    if (parsePacket(packet, packetLength, parsed)) {
-      updateSlightTurnFlash(parsed, millis());
-      readyScreen = false;
-      if (parsed.arrow[0] != 'F' && parsed.label[0] != '\0' &&
-          strcmp(parsed.label, currentPlaceName) != 0) {
-        strlcpy(currentPlaceName, parsed.label, sizeof(currentPlaceName));
-        placeBannerVisibleUntilMs = millis() + 5000;
+    if (handleControlPacket(activeBuffer, packetLength)) {
+      // Control packets are consumed without entering route parsing.
+    } else if (parsePacket(activeBuffer, packetLength, parsed)) {
+      if (bleConnected) {
+        updateSlightTurnFlash(parsed, now);
+        displayMode = MODE_NAVIGATION;
+        if (!parsed.hasMeta) {
+          parsed.progressRingEnabled = progressRingEnabled;
+        }
+        if (parsed.arrow[0] != 'F' && parsed.label[0] != '\0' &&
+            strcmp(parsed.label, currentPlaceName) != 0) {
+          strlcpy(currentPlaceName, parsed.label, sizeof(currentPlaceName));
+          placeBannerVisibleUntilMs = now + 5000;
+        }
+        route = parsed;
+        if (parsed.hasMeta &&
+            (parsed.rainLockEnabled != rainLockEnabled ||
+             parsed.progressRingEnabled != progressRingEnabled)) {
+          applyDisplayConfig(
+              parsed.rainLockEnabled, parsed.progressRingEnabled);
+        }
       }
-      route = parsed;
-      renderFrame();
-    } else {
-      Serial.println("BLE packet rejected: malformed route payload");
     }
+    renderFrame();
   }
 
   if (placeBannerVisibleUntilMs != 0 &&
-      static_cast<int32_t>(placeBannerVisibleUntilMs - millis()) <= 0) {
+      static_cast<int32_t>(placeBannerVisibleUntilMs - now) <= 0) {
     placeBannerVisibleUntilMs = 0;
     renderFrame();
   }
 
+  if (infoOverlayVisibleUntilMs != 0 &&
+      static_cast<int32_t>(infoOverlayVisibleUntilMs - now) <= 0) {
+    infoOverlayVisibleUntilMs = 0;
+    renderFrame();
+  }
+
+  if (etaPanelVisibleUntilMs != 0 &&
+      static_cast<int32_t>(etaPanelVisibleUntilMs - now) <= 0) {
+    etaPanelVisibleUntilMs = 0;
+    renderFrame();
+  }
+
   if (shadeOpen &&
-      static_cast<int32_t>(millis() - shadeVisibleUntilMs) >= 0) {
+      static_cast<int32_t>(now - shadeVisibleUntilMs) >= 0) {
     shadeOpen = false;
     shadeVisibleUntilMs = 0;
     renderFrame();
   }
 
-  const uint32_t now = millis();
-  updateSlightTurnFlashAnimation(now);
-  if (readyScreen && now - lastReadyFrameAtMs >= kReadyFrameIntervalMs) {
-    updateIdleMotion();
+  const bool staleNavigation = isNavigationStale(now);
+  const bool staleStateChanged =
+      staleNavigation != lastRenderedStaleState ||
+      bleConnected != lastRenderedBleConnected;
+  if (staleStateChanged) {
+    lastRenderedStaleState = staleNavigation;
+    lastRenderedBleConnected = bleConnected;
     renderFrame();
+  }
+
+  updateSlightTurnFlashAnimation(now);
+  if (displayMode != MODE_NAVIGATION &&
+      now - lastReadyFrameAtMs >= kReadyFrameIntervalMs) {
+    updateIdleMotion();
     lastReadyFrameAtMs = now;
+  } else if (isActiveNavigation() && route.rerouting &&
+             now - lastDynamicFrameAtMs >= kReadyFrameIntervalMs) {
+    lastDynamicFrameAtMs = now;
+  }
+
+  const bool tapPillActive =
+      static_cast<int32_t>(placeBannerVisibleUntilMs - now) > 0 ||
+      static_cast<int32_t>(infoOverlayVisibleUntilMs - now) > 0;
+  const bool etaPanelActive =
+      static_cast<int32_t>(etaPanelVisibleUntilMs - now) > 0;
+  const bool redFlashActive =
+      flashBorderOn || static_cast<int32_t>(flashUntilMs - now) > 0;
+  const bool amberPulseActive =
+      isActiveNavigation() && route.rerouting;
+  const bool animationNeedsTick =
+      redFlashActive || amberPulseActive || tapPillActive ||
+      etaPanelActive || shadeOpen || displayMode == MODE_LEAN_ANGLE ||
+      displayMode == MODE_IDLE;
+  const bool frameNeeded =
+      renderedPacketSeq != parsedPacketSeq ||
+      renderedFrameRequestSeq != frameRequestSeq ||
+      animationNeedsTick || staleStateChanged;
+  if (frameNeeded && now - lastDrawMs >= kMinDrawIntervalMs) {
+    drawFrame();
+    lastDrawMs = millis();
+    renderedPacketSeq = parsedPacketSeq;
+    renderedFrameRequestSeq = frameRequestSeq;
   }
 }

@@ -9,6 +9,34 @@ import java.io.ObjectOutputStream
 
 class NavProjectionTest {
     @Test
+    fun navigationMetaUsesTheBackwardCompatibleSixthField() {
+        val meta = NavProjection.formatMeta(
+            progressPct = 62,
+            remainingDistanceText = "23 km",
+            etaText = "4:25 PM",
+            rainLockEnabled = false,
+            progressRingEnabled = true,
+            rerouting = false
+        )
+        val payload = NavProjection.appendMeta(
+            "S|180 m|120,185;120,130|Nedumbassery|",
+            meta
+        )
+
+        assertEquals("62,23 km,4:25 PM,R0P1A0", meta)
+        assertEquals(6, payload.split('|', limit = 6).size)
+        assertTrue(payload.toByteArray(Charsets.UTF_8).size <= 380)
+        assertEquals(
+            "850 m",
+            NavProjection.formatRemainingTripDistance(850.0)
+        )
+        assertEquals(
+            "F|0 m||Kochi Airport|",
+            NavProjection.appendMeta("F|0 m||Kochi Airport|", meta)
+        )
+    }
+
+    @Test
     fun navigationRouteCanBeSentToTheForegroundService() {
         val route = NavigationRoute(
             points = buildList {
