@@ -13,11 +13,13 @@ import java.io.IOException
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class SharedDestination(
     val name: String,
     val lat: Double,
-    val lon: Double
+    val lon: Double,
+    val waypoints: List<GeoPoint> = emptyList()
 )
 
 class DestinationResolutionException(
@@ -67,49 +69,49 @@ class GoogleMapsShareParser(
 
         for (url in candidateUrls) {
             extractQueryCoordinates(url)?.let { (lat, lon) ->
-                return SharedDestination(name ?: coordinateLabel(lat, lon), lat, lon)
+                return sharedDestination(candidateUrls, name, lat, lon)
             }
         }
 
         for (url in candidateUrls) {
             extractDeepLinkCoordinates(url)?.let { (lat, lon) ->
-                return SharedDestination(name ?: coordinateLabel(lat, lon), lat, lon)
+                return sharedDestination(candidateUrls, name, lat, lon)
             }
         }
 
         extractDeepLinkCoordinates(expandedHtml.orEmpty())?.let { (lat, lon) ->
-            return SharedDestination(name ?: coordinateLabel(lat, lon), lat, lon)
+            return sharedDestination(candidateUrls, name, lat, lon)
         }
 
         val metadataUrls = extractOgImageUrls(expandedHtml.orEmpty())
         for (url in metadataUrls) {
             extractOgImageCoordinates(url)?.let { (lat, lon) ->
-                return SharedDestination(name ?: coordinateLabel(lat, lon), lat, lon)
+                return sharedDestination(candidateUrls, name, lat, lon)
             }
         }
 
         for (url in candidateUrls) {
             val pathDestination = extractDirectionsDestinationSegment(url)
             coordinatePair(pathDestination)?.let { (lat, lon) ->
-                return SharedDestination(name ?: coordinateLabel(lat, lon), lat, lon)
+                return sharedDestination(candidateUrls, name, lat, lon)
             }
         }
 
         for (url in candidateUrls) {
             extractViewportCoordinates(url)?.let { (lat, lon) ->
-                return SharedDestination(name ?: coordinateLabel(lat, lon), lat, lon)
+                return sharedDestination(candidateUrls, name, lat, lon)
             }
         }
         for (url in metadataUrls) {
             extractViewportCoordinates(url)?.let { (lat, lon) ->
-                return SharedDestination(name ?: coordinateLabel(lat, lon), lat, lon)
+                return sharedDestination(candidateUrls, name, lat, lon)
             }
         }
 
         if (name.isNullOrBlank()) {
             if (expansionError != null) {
                 throw DestinationResolutionException(
-                    "Failed expanding Maps link: ${describeFailure(expansionError)}",
+                    "Failed to expand Maps link: ${describeFailure(expansionError)}",
                     expansionError
                 )
             }
@@ -118,6 +120,28 @@ class GoogleMapsShareParser(
             )
         }
         return geocode(name)
+    }
+
+    private fun sharedDestination(
+        urls: List<String>,
+        name: String?,
+        latitude: Double,
+        longitude: Double
+    ): SharedDestination = SharedDestination(
+        name = name ?: coordinateLabel(latitude, longitude),
+        lat = latitude,
+        lon = longitude,
+        waypoints = extractWaypoints(urls, latitude, longitude)
+    )
+
+    private fun extractWaypoints(
+        urls: List<String>,
+        destinationLatitude: Double,
+        destinationLongitude: Double
+    ): List<GeoPoint> {
+        val source = urls.firstOrNull { WAYPOINT_PATTERN.containsMatchIn(decodeMapTokens(it)) }
+            ?: return emptyList()
+        return extractWaypointsFromUrl(source, destinationLatitude, destinationLongitude)
     }
 
     private data class MapsExpansion(val url: String, val html: String)
@@ -136,19 +160,40 @@ class GoogleMapsShareParser(
             .header("Accept-Language", "en-US,en;q=0.9")
             .get()
             .build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("Google Maps returned HTTP ${response.code}.")
+        val retryClient = httpClient.newBuilder()
+            .callTimeout(MAPS_EXPANSION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+        var lastError: IOException? = null
+        repeat(MAPS_EXPANSION_ATTEMPTS) { attempt ->
+            try {
+                retryClient.newCall(request).execute().use { response ->
+                    if (response.code !in 200..399) {
+                        throw IOException("Google Maps returned HTTP ${response.code}.")
+                    }
+                    val finalUrl = response.request.url
+                    if (!finalUrl.isHttps || !isGoogleMapsHost(finalUrl.host)) {
+                        throw IOException(
+                            "Google Maps redirected to an unsupported host: ${finalUrl.host}."
+                        )
+                    }
+                    return MapsExpansion(
+                        url = finalUrl.toString(),
+                        html = response.body?.string().orEmpty()
+                    )
+                }
+            } catch (error: IOException) {
+                lastError = error
+                if (attempt < MAPS_EXPANSION_ATTEMPTS - 1) {
+                    try {
+                        Thread.sleep(MAPS_EXPANSION_RETRY_DELAY_MILLIS)
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw IOException("Interrupted while retrying the shared Maps link.", interrupted)
+                    }
+                }
             }
-            val finalUrl = response.request.url
-            if (!finalUrl.isHttps || !isGoogleMapsHost(finalUrl.host)) {
-                throw IOException("Google Maps redirected to an unsupported host: ${finalUrl.host}.")
-            }
-            return MapsExpansion(
-                url = finalUrl.toString(),
-                html = response.body?.string().orEmpty()
-            )
         }
+        throw lastError ?: IOException("Failed to expand Maps link.")
     }
 
     private fun extractQueryCoordinates(url: String): Pair<Double, Double>? {
@@ -409,9 +454,40 @@ class GoogleMapsShareParser(
             host == "goo.gl"
 
     companion object {
+        internal fun extractWaypointsFromUrl(
+            url: String,
+            destinationLatitude: Double,
+            destinationLongitude: Double
+        ): List<GeoPoint> =
+            WAYPOINT_PATTERN.findAll(decodeMapTokens(url))
+                .mapNotNull { match ->
+                    val longitude = match.groupValues[1].toDoubleOrNull()
+                        ?: return@mapNotNull null
+                    val latitude = match.groupValues[2].toDoubleOrNull()
+                        ?: return@mapNotNull null
+                    if (!latitude.isFinite() || !longitude.isFinite() ||
+                        latitude !in -90.0..90.0 || longitude !in -180.0..180.0 ||
+                        (kotlin.math.abs(latitude - destinationLatitude) < 0.000001 &&
+                            kotlin.math.abs(longitude - destinationLongitude) < 0.000001)
+                    ) {
+                        return@mapNotNull null
+                    }
+                    GeoPoint(latitude, longitude)
+                }
+                .distinct()
+                .toList()
+
+        private fun decodeMapTokens(url: String): String =
+            url.replace("%21", "!", ignoreCase = true)
+                .replace("%2d", "-", ignoreCase = true)
+                .replace("%2e", ".", ignoreCase = true)
+
         private const val MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
+        private const val MAPS_EXPANSION_ATTEMPTS = 3
+        private const val MAPS_EXPANSION_TIMEOUT_SECONDS = 10L
+        private const val MAPS_EXPANSION_RETRY_DELAY_MILLIS = 600L
         private const val NOMINATIM_USER_AGENT = "ESP32NavCompanion/1.0"
         private val GOOGLE_REGIONAL_HOST_PATTERN =
             Regex("""(?:[a-z0-9-]+\.)?google\.(?:[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})""")
@@ -423,6 +499,8 @@ class GoogleMapsShareParser(
             Regex("""(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)""")
         private val DEEP_LINK_COORDINATE_PATTERN =
             Regex("""!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+        private val WAYPOINT_PATTERN =
+            Regex("""!1d(-?\d+(?:\.\d+)?)!2d(-?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
         private val VIEWPORT_COORDINATE_PATTERN =
             Regex("""/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),""")
         private val TO_DESTINATION_PATTERN =

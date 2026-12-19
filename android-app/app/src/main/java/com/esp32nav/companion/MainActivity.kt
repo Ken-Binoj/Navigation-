@@ -74,6 +74,8 @@ import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
@@ -161,10 +163,20 @@ private fun NavigationScreen() {
     var permissionMessage by remember { mutableStateOf<String?>(null) }
     var isFetchingRoute by remember { mutableStateOf(false) }
     var isResolvingSharedRoute by remember { mutableStateOf(false) }
+    var sharedRouteRequestGeneration by remember { mutableIntStateOf(0) }
     var sharedDestination by remember { mutableStateOf<SharedDestination?>(null) }
+    var selectedTravelMode by remember {
+        mutableStateOf(RouteRepository.TRAVEL_MODE_TWO_WHEELER)
+    }
     var routeStartLocation by remember { mutableStateOf<GeoPoint?>(null) }
     var sharedRouteAvailable by remember { mutableStateOf(false) }
     var tripActive by remember { mutableStateOf(false) }
+    var tripServiceStarted by remember { mutableStateOf(false) }
+    var switchingTravelMode by remember { mutableStateOf<String?>(null) }
+    var stubDebounceJob by remember { mutableStateOf<Job?>(null) }
+    var stubEnrichmentInFlight by remember {
+        mutableStateOf(emptySet<NavigationRoute>())
+    }
     var isRerouting by remember { mutableStateOf(false) }
     var isReroutingOrOffRoute by remember { mutableStateOf(false) }
     var rainLockEnabled by remember {
@@ -178,7 +190,12 @@ private fun NavigationScreen() {
     var pendingPermissionSet by remember { mutableStateOf(emptyList<String>()) }
     var pendingBluetoothAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    val routeMatcher = remember(route) { NavProjection.RouteProgressMatcher() }
+    val routeMatcher = remember(
+        route.points,
+        route.steps,
+        route.totalDistanceMeters,
+        route.durationSeconds
+    ) { NavProjection.RouteProgressMatcher() }
     val currentRoute by rememberUpdatedState(route)
     val currentRouteMatcher by rememberUpdatedState(routeMatcher)
 
@@ -274,6 +291,7 @@ private fun NavigationScreen() {
                         lastSentPlaceName = ""
                         isReroutingOrOffRoute = false
                         servicePayload = null
+                        tripServiceStarted = false
                         liveLocationEligibleForGeocoding = false
                         tripActive = true
                         liveGpsMode = true
@@ -299,8 +317,19 @@ private fun NavigationScreen() {
                                 destination.lon
                             )
                             putExtra(NavForegroundService.EXTRA_DESTINATION_NAME, destination.name)
+                            putExtra(
+                                NavForegroundService.EXTRA_INTERMEDIATE_POINTS,
+                                destination.waypoints.joinToString(";") {
+                                    "${it.latitude},${it.longitude}"
+                                }
+                            )
+                            putExtra(
+                                NavForegroundService.EXTRA_TRAVEL_MODE,
+                                selectedTravelMode
+                            )
                         }
                         ContextCompat.startForegroundService(context, serviceIntent)
+                        tripServiceStarted = true
                     }
                 }
             }
@@ -311,6 +340,7 @@ private fun NavigationScreen() {
         isAutoRunning = false
         isReroutingOrOffRoute = false
         tripActive = false
+        tripServiceStarted = false
         liveGpsMode = false
         liveSample = null
         liveLocationEligibleForGeocoding = false
@@ -335,6 +365,7 @@ private fun NavigationScreen() {
     }
 
     fun cancelRouteSelection() {
+        stubDebounceJob?.cancel()
         isAutoRunning = false
         routeLoaded = false
         sharedRouteAvailable = false
@@ -348,7 +379,70 @@ private fun NavigationScreen() {
         retryAction = null
     }
 
-    fun loadSharedRoute(destination: SharedDestination) {
+    fun cacheStubResult(original: NavigationRoute, updated: NavigationRoute) {
+        val index = availableRoutes.indexOf(original)
+        if (index < 0) return
+        val nextRoutes = availableRoutes.toMutableList()
+        nextRoutes[index] = updated
+        availableRoutes = nextRoutes
+        if (route == original) {
+            route = updated
+            if (tripActive && tripServiceStarted) {
+                val updateIntent = Intent(context, NavForegroundService::class.java).apply {
+                    action = NavForegroundService.ACTION_UPDATE_ROUTE
+                    putExtra(NavForegroundService.EXTRA_ROUTE, updated as java.io.Serializable)
+                }
+                ContextCompat.startForegroundService(context, updateIntent)
+            }
+        }
+    }
+
+    fun scheduleSelectedRouteStubEnrichment(index: Int) {
+        val selected = availableRoutes.getOrNull(index) ?: return
+        if (!selected.sourceLabel.startsWith("Google") ||
+            selected.stubStatus != RouteRepository.LOADING_STUB_STATUS ||
+            selected in stubEnrichmentInFlight
+        ) {
+            return
+        }
+        stubDebounceJob?.cancel()
+        stubDebounceJob = scope.launch {
+            delay(STUB_ENRICHMENT_DEBOUNCE_MILLIS)
+            if (selectedRouteIndex != index ||
+                availableRoutes.getOrNull(index) != selected ||
+                selected in stubEnrichmentInFlight
+            ) {
+                return@launch
+            }
+            stubEnrichmentInFlight = stubEnrichmentInFlight + selected
+            scope.launch {
+                try {
+                    val enriched = routeRepository.enrichRouteWithOsrmStubs(selected)
+                    cacheStubResult(selected, enriched)
+                } catch (error: IOException) {
+                    cacheStubResult(
+                        selected,
+                        selected.copy(
+                            stubStatus = error.message
+                                ?.takeIf { it.startsWith("HTTP ") }
+                                ?.let { "0 stubs ($it)" }
+                                ?: "0 stubs (OSRM busy)"
+                        )
+                    )
+                } catch (_: JSONException) {
+                    cacheStubResult(selected, selected.copy(stubStatus = "0 stubs (OSRM busy)"))
+                } finally {
+                    stubEnrichmentInFlight = stubEnrichmentInFlight - selected
+                }
+            }
+        }
+    }
+
+    fun loadSharedRoute(
+        destination: SharedDestination,
+        travelMode: String = selectedTravelMode
+    ) {
+        val requestGeneration = ++sharedRouteRequestGeneration
         scope.launch {
             isResolvingSharedRoute = true
             routeLoaded = false
@@ -358,37 +452,46 @@ private fun NavigationScreen() {
                 val location = try {
                     getCurrentLocation(locationClient)
                 } catch (error: com.google.android.gms.common.api.ApiException) {
+                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
                     routeMessage = "Failed getting current location: ${error.describeFailure()}"
                     retryAction = { loadSharedRoute(destination) }
                     return@launch
                 } catch (error: IOException) {
+                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
                     routeMessage = "Failed getting current location: ${error.describeFailure()}"
                     retryAction = { loadSharedRoute(destination) }
                     return@launch
                 } catch (error: SecurityException) {
+                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
                     routeMessage = "Failed getting current location: ${error.describeFailure()}"
                     retryAction = { loadSharedRoute(destination) }
                     return@launch
                 }
+                if (requestGeneration != sharedRouteRequestGeneration) return@launch
                 val start = GeoPoint(location.latitude, location.longitude)
-                routeMessage = "Fetching OSRM route…"
+                routeMessage = "Fetching route…"
                 val result = try {
                     routeRepository.fetchDrivingRoute(
                         start = start,
                         destination = GeoPoint(destination.lat, destination.lon),
-                        useFallbackOnError = false
+                        useFallbackOnError = false,
+                        intermediates = destination.waypoints,
+                        travelMode = travelMode
                     )
                 } catch (error: JSONException) {
+                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
                     routeMessage = "OSRM route failed: invalid response (${error.describeFailure()})"
                     retryAction = { loadSharedRoute(destination) }
                     return@launch
                 } catch (error: IOException) {
+                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
                     routeMessage = error.message?.takeIf {
                         it.startsWith("OSRM route failed:")
                     } ?: "OSRM route failed: ${error.describeFailure()}"
                     retryAction = { loadSharedRoute(destination) }
                     return@launch
                 }
+                if (requestGeneration != sharedRouteRequestGeneration) return@launch
                 availableRoutes = result.routes
                 selectedRouteIndex = 0
                 route = result.routes.firstOrNull() ?: result.route
@@ -400,10 +503,17 @@ private fun NavigationScreen() {
                 routeStartLocation = start
                 sharedRouteAvailable = true
                 routeLoaded = true
-                routeMessage = "Driving route loaded · ${formatRouteDistance(route.totalDistanceMeters)}"
+                scheduleSelectedRouteStubEnrichment(0)
+                routeMessage =
+                    "${route.sourceLabel} route loaded · ${formatRouteDistance(route.totalDistanceMeters)}"
                 retryAction = null
             } finally {
-                isResolvingSharedRoute = false
+                if (requestGeneration == sharedRouteRequestGeneration) {
+                    isResolvingSharedRoute = false
+                    if (switchingTravelMode == travelMode) {
+                        switchingTravelMode = null
+                    }
+                }
             }
         }
     }
@@ -536,11 +646,28 @@ private fun NavigationScreen() {
                         as? NavigationRoute)
                 }
                 if (updatedRoute != null) {
+                    val routeChanged = route.points != updatedRoute.points ||
+                        route.steps != updatedRoute.steps ||
+                        route.totalDistanceMeters != updatedRoute.totalDistanceMeters ||
+                        route.durationSeconds != updatedRoute.durationSeconds
                     route = updatedRoute
-                    availableRoutes = listOf(updatedRoute)
-                    selectedRouteIndex = 0
-                    routeMatcher.reset()
-                    servicePayload = null
+                    if (routeChanged) {
+                        availableRoutes = listOf(updatedRoute)
+                        selectedRouteIndex = 0
+                        routeMatcher.reset()
+                        progress = 0f
+                        servicePayload = null
+                    } else {
+                        val routesWithUpdate = availableRoutes.toMutableList()
+                        val selectedIndex = selectedRouteIndex.coerceIn(
+                            0,
+                            routesWithUpdate.lastIndex.coerceAtLeast(0)
+                        )
+                        if (routesWithUpdate.isNotEmpty()) {
+                            routesWithUpdate[selectedIndex] = updatedRoute
+                            availableRoutes = routesWithUpdate
+                        }
+                    }
                     sharedRouteAvailable = true
                 }
             }
@@ -593,7 +720,7 @@ private fun NavigationScreen() {
         }
     }
 
-    LaunchedEffect(tripActive, liveGpsMode, sharedDestination) {
+    LaunchedEffect(tripActive, liveGpsMode, sharedDestination, selectedTravelMode) {
             val destination = sharedDestination ?: return@LaunchedEffect
             if (tripActive || !liveGpsMode) return@LaunchedEffect
             var offRouteSinceMillis = 0L
@@ -631,7 +758,9 @@ private fun NavigationScreen() {
                         val result = routeRepository.fetchDrivingRoute(
                             start = sample.location,
                             destination = GeoPoint(destination.lat, destination.lon),
-                            useFallbackOnError = false
+                            useFallbackOnError = false,
+                            intermediates = destination.waypoints,
+                            travelMode = selectedTravelMode
                         )
                         routeMatcher.reset()
                         availableRoutes = result.routes
@@ -906,13 +1035,21 @@ private fun NavigationScreen() {
                 start = routeStartLocation ?: route.points.first(),
                 destination = GeoPoint(destination.lat, destination.lon),
                 destinationName = destination.name,
+                selectedTravelMode = selectedTravelMode,
+                switchingTravelMode = switchingTravelMode,
                 onRouteSelected = { index ->
                     availableRoutes.getOrNull(index)?.let { selected ->
                         selectedRouteIndex = index
                         route = selected
                         routeMatcher.reset()
                         progress = 0f
+                        scheduleSelectedRouteStubEnrichment(index)
                     }
+                },
+                onTravelModeSelected = { travelMode ->
+                    selectedTravelMode = travelMode
+                    switchingTravelMode = travelMode
+                    loadSharedRoute(destination, travelMode)
                 },
                 onStartTrip = { startTrip() },
                 onSimulate = { startSimulation() },
@@ -1023,6 +1160,7 @@ private fun NavigationScreen() {
                                 }
                                 isAutoRunning = false
                                 tripActive = false
+                                tripServiceStarted = false
                                 liveGpsMode = false
                                 liveSample = null
                                 liveLocationEligibleForGeocoding = false
@@ -1096,7 +1234,7 @@ private fun NavigationScreen() {
                         fontSize = 10.sp
                     )
                     Text(
-                        text = "Build #13",
+                        text = "Build #15",
                         color = Color(0xFF657181),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 9.sp
@@ -1425,6 +1563,7 @@ private fun formatRouteDistance(distanceMeters: Double): String =
         "%.1f km".format(distanceMeters / 1_000.0)
     }
 
+private const val STUB_ENRICHMENT_DEBOUNCE_MILLIS = 400L
 private const val OFF_ROUTE_DISTANCE_METERS = 45.0
 private const val OFF_ROUTE_DURATION_MILLIS = 3_000L
 private const val REROUTE_COOLDOWN_MILLIS = 10_000L

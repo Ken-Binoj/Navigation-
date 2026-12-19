@@ -1,3 +1,15 @@
+import java.util.Properties
+
+val googleMapsApiKey = Properties().apply {
+    val localProperties = rootProject.file("local.properties")
+    if (localProperties.isFile) {
+        localProperties.inputStream().use(::load)
+    }
+}.getProperty("GOOGLE_MAPS_API_KEY", "")
+val escapedGoogleMapsApiKey = googleMapsApiKey
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -17,6 +29,11 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField(
+            "String",
+            "GOOGLE_MAPS_API_KEY",
+            "\"$escapedGoogleMapsApiKey\""
+        )
     }
 
     buildTypes {
@@ -33,6 +50,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

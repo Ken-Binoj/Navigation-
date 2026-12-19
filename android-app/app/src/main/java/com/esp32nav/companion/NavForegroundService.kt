@@ -42,6 +42,8 @@ class NavForegroundService : Service() {
 
     private var activeRoute: NavigationRoute? = null
     private var destination: GeoPoint? = null
+    private var intermediatePoints: List<GeoPoint> = emptyList()
+    private var travelMode = RouteRepository.TRAVEL_MODE_TWO_WHEELER
     private var destinationName = "Destination"
     private var currentPlaceName = RouteRepository.FALLBACK_PLACE_NAME
     private var lastSentPlaceName = ""
@@ -71,6 +73,14 @@ class NavForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (startIntent.action == ACTION_UPDATE_ROUTE) {
+            val updatedRoute = startIntent.navigationRoute() ?: return START_NOT_STICKY
+            if (activeRoute == null) return START_NOT_STICKY
+            activeRoute = updatedRoute
+            publishRoute(updatedRoute, "Route details updated")
+            serviceScope.launch { sendLatestPayload() }
+            return START_STICKY
+        }
         val route = startIntent.navigationRoute()
         val destinationLatitude =
             startIntent.getDoubleExtra(EXTRA_DESTINATION_LATITUDE, Double.NaN)
@@ -85,6 +95,15 @@ class NavForegroundService : Service() {
 
         activeRoute = route
         destination = GeoPoint(destinationLatitude, destinationLongitude)
+        intermediatePoints = parseIntermediatePoints(
+            startIntent.getStringExtra(EXTRA_INTERMEDIATE_POINTS)
+        )
+        travelMode = startIntent.getStringExtra(EXTRA_TRAVEL_MODE)
+            ?.takeIf {
+                it == RouteRepository.TRAVEL_MODE_TWO_WHEELER ||
+                    it == RouteRepository.TRAVEL_MODE_DRIVE
+            }
+            ?: RouteRepository.TRAVEL_MODE_TWO_WHEELER
         destinationName = NavProjection.sanitizeLabel(
             startIntent.getStringExtra(EXTRA_DESTINATION_NAME).orEmpty()
                 .ifBlank { "Destination" }
@@ -217,7 +236,9 @@ class NavForegroundService : Service() {
                 val result = routeRepository.fetchDrivingRoute(
                     start = point,
                     destination = destination,
-                    useFallbackOnError = false
+                    useFallbackOnError = false,
+                    intermediates = intermediatePoints,
+                    travelMode = travelMode
                 )
                 activeRoute = result.routes.firstOrNull() ?: result.route
                 routeMatcher.reset()
@@ -404,14 +425,31 @@ class NavForegroundService : Service() {
         return getSerializableExtra(EXTRA_ROUTE) as? NavigationRoute
     }
 
+    private fun parseIntermediatePoints(value: String?): List<GeoPoint> =
+        value.orEmpty().split(';').mapNotNull { encodedPoint ->
+            val coordinates = encodedPoint.split(',')
+            if (coordinates.size != 2) return@mapNotNull null
+            val latitude = coordinates[0].toDoubleOrNull() ?: return@mapNotNull null
+            val longitude = coordinates[1].toDoubleOrNull() ?: return@mapNotNull null
+            if (!latitude.isFinite() || !longitude.isFinite() ||
+                latitude !in -90.0..90.0 || longitude !in -180.0..180.0
+            ) {
+                return@mapNotNull null
+            }
+            GeoPoint(latitude, longitude)
+        }
+
     companion object {
         const val ACTION_START_TRIP = "com.esp32nav.companion.action.START_TRIP"
         const val ACTION_STOP_TRIP = "com.esp32nav.companion.action.STOP_TRIP"
+        const val ACTION_UPDATE_ROUTE = "com.esp32nav.companion.action.UPDATE_ROUTE"
         const val ACTION_UPDATE = "com.esp32nav.companion.action.NAV_UPDATE"
         const val EXTRA_ROUTE = "route"
         const val EXTRA_DESTINATION_LATITUDE = "destination_latitude"
         const val EXTRA_DESTINATION_LONGITUDE = "destination_longitude"
         const val EXTRA_DESTINATION_NAME = "destination_name"
+        const val EXTRA_INTERMEDIATE_POINTS = "intermediate_points"
+        const val EXTRA_TRAVEL_MODE = "travel_mode"
         const val EXTRA_LATITUDE = "latitude"
         const val EXTRA_LONGITUDE = "longitude"
         const val EXTRA_BEARING = "bearing"
