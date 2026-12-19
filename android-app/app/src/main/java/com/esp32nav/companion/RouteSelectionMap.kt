@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -43,7 +45,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
@@ -70,6 +71,7 @@ import org.osmdroid.views.overlay.Polyline
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.ceil
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -92,315 +94,195 @@ fun RouteSelectionMap(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val apiKey = BuildConfig.GOOGLE_MAPS_API_KEY
-    val latestOnRouteSelected by rememberUpdatedState(onRouteSelected)
-    var isOsmSelected by remember(apiKey) {
+    var useOsmFallback by remember(apiKey) {
         mutableStateOf(apiKey.isBlank())
     }
-    var googleMapReady by remember { mutableStateOf(false) }
-    var googleMapGeneration by remember { mutableIntStateOf(0) }
-    val mapView = remember(context) {
-        Configuration.getInstance().userAgentValue = context.packageName
-        MapView(context).apply {
-            setTileSource(TileSourceFactory.MAPNIK)
-            setMultiTouchControls(true)
-            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
-            isTilesScaledToDpi = true
-            minZoomLevel = 4.0
-            maxZoomLevel = 20.0
-            isFlingEnabled = true
-            clipChildren = true
-            clipToPadding = true
-            setOnTouchListener { view, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN,
-                    MotionEvent.ACTION_POINTER_DOWN,
-                    MotionEvent.ACTION_MOVE ->
-                        view.parent?.requestDisallowInterceptTouchEvent(true)
-                    MotionEvent.ACTION_UP,
-                    MotionEvent.ACTION_CANCEL ->
-                        view.parent?.requestDisallowInterceptTouchEvent(false)
-                }
-                false
-            }
-            controller.setZoom(5.0)
-        }
+    val isDisposed = remember { AtomicBoolean(false) }
+    val mainHandler = remember(context) { Handler(Looper.getMainLooper()) }
+    val mapViewHolder = remember { arrayOfNulls<MapView>(1) }
+    val mapAttachListenerHolder = remember {
+        arrayOfNulls<View.OnAttachStateChangeListener>(1)
     }
-    val googleMapView = remember(context, apiKey) {
-        if (apiKey.isBlank()) {
-            null
-        } else {
-            WebView(context).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                setBackgroundColor(AndroidColor.rgb(18, 18, 18))
-                val mainHandler = Handler(Looper.getMainLooper())
-                addJavascriptInterface(
-                    object {
-                        @JavascriptInterface
-                        fun onRouteSelected(index: Int) {
-                            mainHandler.post { latestOnRouteSelected(index) }
-                        }
-
-                        @JavascriptInterface
-                        fun onMapReady() {
-                            mainHandler.post {
-                                googleMapReady = true
-                                googleMapGeneration += 1
-                            }
-                        }
-
-                        @JavascriptInterface
-                        fun onMapError() {
-                            mainHandler.post { isOsmSelected = true }
-                        }
-                    },
-                    "AndroidMapBridge"
-                )
-                webChromeClient = WebChromeClient()
-                webViewClient = object : WebViewClient() {
-                    override fun onReceivedError(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                        error: WebResourceError?
-                    ) {
-                        if (request?.isForMainFrame == true ||
-                            request?.url?.host?.endsWith("maps.googleapis.com") == true
-                        ) {
-                            isOsmSelected = true
-                        }
-                    }
-
-                    override fun onReceivedHttpError(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                        errorResponse: WebResourceResponse?
-                    ) {
-                        if (request?.url?.host?.endsWith("maps.googleapis.com") == true) {
-                            isOsmSelected = true
-                        }
-                    }
-                }
-                setOnTouchListener { view, event ->
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN,
-                        MotionEvent.ACTION_POINTER_DOWN,
-                        MotionEvent.ACTION_MOVE ->
-                            view.parent?.requestDisallowInterceptTouchEvent(true)
-                        MotionEvent.ACTION_UP,
-                        MotionEvent.ACTION_CANCEL ->
-                            view.parent?.requestDisallowInterceptTouchEvent(false)
-                    }
-                    false
-                }
-                loadDataWithBaseURL(
-                    "https://localhost/",
-                    googleMapsHtml(apiKey),
-                    "text/html",
-                    "UTF-8",
-                    null
-                )
-            }
+    val mapFitKeyHolder = remember { intArrayOf(Int.MIN_VALUE) }
+    fun postUiUpdate(update: () -> Unit) {
+        if (isDisposed.get()) return
+        mainHandler.post {
+            if (!isDisposed.get()) update()
         }
     }
     val routeGeometry = routes.map(NavigationRoute::points)
     val routeFitKey = remember(routeGeometry, start, destination) {
         31 * (31 * routeGeometry.hashCode() + start.hashCode()) + destination.hashCode()
     }
-    var lastFittedRouteKey by remember(mapView) { mutableStateOf<Int?>(null) }
-    var lastGoogleFitToken by remember(googleMapView) {
-        mutableStateOf<Pair<Int, Int>?>(null)
+    val latestOsmMapUpdate by rememberUpdatedState<(MapView) -> Unit> { mapView ->
+        if (!mapView.isAttachedToWindow) return@rememberUpdatedState
+        try {
+            mapView.overlays.clear()
+            routes.forEachIndexed { index, route ->
+                if (index != selectedRouteIndex) {
+                    mapView.overlays += createRoutePolyline(
+                        mapView,
+                        route,
+                        AndroidColor.rgb(142, 150, 160),
+                        5f,
+                        index,
+                        onRouteSelected
+                    )
+                }
+            }
+            routes.getOrNull(selectedRouteIndex)?.let { route ->
+                mapView.overlays += createRoutePolyline(
+                    mapView,
+                    route,
+                    AndroidColor.rgb(0, 212, 255),
+                    7f,
+                    selectedRouteIndex,
+                    onRouteSelected
+                )
+            }
+            mapView.overlays += createMarker(
+                mapView,
+                start,
+                "Start",
+                AndroidColor.rgb(0, 210, 105)
+            )
+            mapView.overlays += createMarker(
+                mapView,
+                destination,
+                "Destination",
+                AndroidColor.rgb(235, 65, 65)
+            )
+            if (mapFitKeyHolder[0] != routeFitKey) {
+                val allPoints = routes.flatMap(NavigationRoute::points) + listOf(start, destination)
+                if (allPoints.isNotEmpty()) {
+                    val north = allPoints.maxOf(GeoPoint::latitude)
+                    val south = allPoints.minOf(GeoPoint::latitude)
+                    val east = allPoints.maxOf(GeoPoint::longitude)
+                    val west = allPoints.minOf(GeoPoint::longitude)
+                    mapView.zoomToBoundingBox(
+                        BoundingBox(north, east, south, west),
+                        false,
+                        (80 * context.resources.displayMetrics.density).toInt()
+                    )
+                    mapFitKeyHolder[0] = routeFitKey
+                }
+            }
+            mapView.invalidate()
+        } catch (_: NullPointerException) {
+            if (mapView.isAttachedToWindow) {
+                postUiUpdate { useOsmFallback = true }
+            }
+        }
     }
 
-    DisposableEffect(mapView, lifecycleOwner) {
+    DisposableEffect(lifecycleOwner) {
+        fun updateMapLifecycle() {
+            val mapView = mapViewHolder[0] ?: return
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                mapView.onResume()
+            } else {
+                mapView.onPause()
+            }
+        }
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
-                else -> Unit
+            if (event == Lifecycle.Event.ON_RESUME || event == Lifecycle.Event.ON_PAUSE) {
+                updateMapLifecycle()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        mapView.onResume()
+        updateMapLifecycle()
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            mapView.onPause()
-            mapView.onDetach()
         }
     }
 
-    DisposableEffect(googleMapView, lifecycleOwner) {
-        val webView = googleMapView
-        if (webView == null) {
-            onDispose { }
-        } else {
-            val observer = LifecycleEventObserver { _, event ->
-                when (event) {
-                    Lifecycle.Event.ON_RESUME -> webView.onResume()
-                    Lifecycle.Event.ON_PAUSE -> webView.onPause()
-                    else -> Unit
-                }
-            }
-            lifecycleOwner.lifecycle.addObserver(observer)
-            webView.onResume()
-            onDispose {
-                lifecycleOwner.lifecycle.removeObserver(observer)
-                webView.stopLoading()
-                webView.destroy()
-            }
+    DisposableEffect(Unit) {
+        onDispose {
+            isDisposed.set(true)
         }
     }
 
-    LaunchedEffect(googleMapView, googleMapReady, isOsmSelected) {
-        if (googleMapView == null || googleMapReady || isOsmSelected) {
-            return@LaunchedEffect
-        }
-        delay(GOOGLE_MAP_READY_TIMEOUT_MILLIS)
-        if (!googleMapReady) isOsmSelected = true
-    }
-
-    LaunchedEffect(
-        googleMapView,
-        googleMapReady,
-        googleMapGeneration,
-        isOsmSelected,
-        routeFitKey,
-        selectedRouteIndex,
-        routes,
-        start,
-        destination
-    ) {
-        val webView = googleMapView
-        if (webView == null || !googleMapReady || isOsmSelected) {
-            return@LaunchedEffect
-        }
-        val fitToken = googleMapGeneration to routeFitKey
-        val shouldFitBounds = lastGoogleFitToken != fitToken
-        val data = googleMapRouteData(
-            routes = routes,
-            selectedRouteIndex = selectedRouteIndex,
-            start = start,
-            destination = destination,
-            fitBounds = shouldFitBounds
-        )
-        webView.evaluateJavascript("window.updateRoutes($data)", null)
-        if (shouldFitBounds) lastGoogleFitToken = fitToken
-    }
-
-    Column(modifier = modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize().safeDrawingPadding()) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .clipToBounds()
         ) {
-            if (isOsmSelected || googleMapView == null) {
-                AndroidView(
-                    factory = { mapView },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clipToBounds(),
-                    update = { view ->
-                        view.overlays.clear()
-                        routes.forEachIndexed { index, route ->
-                            if (index != selectedRouteIndex) {
-                                view.overlays += createRoutePolyline(
-                                    view,
-                                    route,
-                                    AndroidColor.rgb(142, 150, 160),
-                                    5f,
-                                    index,
-                                    onRouteSelected
-                                )
-                            }
-                        }
-                        routes.getOrNull(selectedRouteIndex)?.let { route ->
-                            view.overlays += createRoutePolyline(
-                                view,
-                                route,
-                                AndroidColor.rgb(0, 212, 255),
-                                7f,
-                                selectedRouteIndex,
-                                onRouteSelected
-                            )
-                        }
-                        view.overlays += createMarker(
-                            view,
-                            start,
-                            "Start",
-                            AndroidColor.rgb(0, 210, 105)
-                        )
-                        view.overlays += createMarker(
-                            view,
-                            destination,
-                            "Destination",
-                            AndroidColor.rgb(235, 65, 65)
-                        )
-                        view.invalidate()
+            if (!useOsmFallback && apiKey.isNotBlank()) {
+                GoogleMapPane(
+                    apiKey = apiKey,
+                    routes = routes,
+                    selectedRouteIndex = selectedRouteIndex,
+                    start = start,
+                    destination = destination,
+                    onRouteSelected = onRouteSelected,
+                    onMapUnavailable = {
+                        postUiUpdate { useOsmFallback = true }
                     }
                 )
             } else {
                 AndroidView(
-                    factory = { googleMapView },
+                    factory = { viewContext ->
+                        Configuration.getInstance().userAgentValue = viewContext.packageName
+                        MapView(viewContext).apply {
+                            setTileSource(TileSourceFactory.MAPNIK)
+                            setMultiTouchControls(true)
+                            zoomController.setVisibility(
+                                CustomZoomButtonsController.Visibility.NEVER
+                            )
+                            isTilesScaledToDpi = true
+                            minZoomLevel = 4.0
+                            maxZoomLevel = 20.0
+                            isFlingEnabled = true
+                            clipChildren = true
+                            clipToPadding = true
+                            setOnTouchListener { view, event ->
+                                when (event.actionMasked) {
+                                    MotionEvent.ACTION_DOWN,
+                                    MotionEvent.ACTION_POINTER_DOWN,
+                                    MotionEvent.ACTION_MOVE ->
+                                        view.parent?.requestDisallowInterceptTouchEvent(true)
+                                    MotionEvent.ACTION_UP,
+                                    MotionEvent.ACTION_CANCEL ->
+                                        view.parent?.requestDisallowInterceptTouchEvent(false)
+                                }
+                                false
+                            }
+                            controller.setZoom(5.0)
+                            mapViewHolder[0] = this
+                            if (lifecycleOwner.lifecycle.currentState
+                                    .isAtLeast(Lifecycle.State.RESUMED)
+                            ) {
+                                onResume()
+                            }
+                            val attachListener = object : View.OnAttachStateChangeListener {
+                                override fun onViewAttachedToWindow(view: View) {
+                                    latestOsmMapUpdate(this@apply)
+                                }
+
+                                override fun onViewDetachedFromWindow(view: View) = Unit
+                            }
+                            mapAttachListenerHolder[0] = attachListener
+                            addOnAttachStateChangeListener(attachListener)
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxSize()
-                        .clipToBounds()
+                        .clipToBounds(),
+                    update = { view ->
+                        if (!view.isAttachedToWindow) return@AndroidView
+                        latestOsmMapUpdate(view)
+                    },
+                    onRelease = { view ->
+                        mapAttachListenerHolder[0]?.let(view::removeOnAttachStateChangeListener)
+                        mapAttachListenerHolder[0] = null
+                        if (mapViewHolder[0] === view) mapViewHolder[0] = null
+                        view.onPause()
+                        view.onDetach()
+                    }
                 )
             }
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp),
-                color = Color(0xE610141A),
-                shape = CircleShape,
-                border = androidx.compose.foundation.BorderStroke(
-                    1.dp,
-                    Color(0xFF58616D)
-                )
-            ) {
-                Row(
-                    modifier = Modifier.padding(3.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    MapModeChip(
-                        label = "GMap",
-                        selected = !isOsmSelected,
-                        enabled = apiKey.isNotBlank(),
-                        onClick = { isOsmSelected = false }
-                    )
-                    MapModeChip(
-                        label = "OSM",
-                        selected = isOsmSelected,
-                        enabled = true,
-                        onClick = { isOsmSelected = true }
-                    )
-                }
-            }
-        }
-
-        LaunchedEffect(mapView, routeFitKey) {
-            if (lastFittedRouteKey == routeFitKey) return@LaunchedEffect
-            val allPoints = routes.flatMap(NavigationRoute::points) +
-                listOf(start, destination)
-            if (allPoints.isEmpty()) return@LaunchedEffect
-            val north = allPoints.maxOf(GeoPoint::latitude)
-            val south = allPoints.minOf(GeoPoint::latitude)
-            val east = allPoints.maxOf(GeoPoint::longitude)
-            val west = allPoints.minOf(GeoPoint::longitude)
-            mapView.post {
-                mapView.zoomToBoundingBox(
-                    BoundingBox(north, east, south, west),
-                    false,
-                    (80 * context.resources.displayMetrics.density).toInt()
-                )
-            }
-            lastFittedRouteKey = routeFitKey
         }
 
         Surface(
@@ -598,6 +480,182 @@ fun RouteSelectionMap(
     }
 }
 
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun GoogleMapPane(
+    apiKey: String,
+    routes: List<NavigationRoute>,
+    selectedRouteIndex: Int,
+    start: GeoPoint,
+    destination: GeoPoint,
+    onRouteSelected: (Int) -> Unit,
+    onMapUnavailable: () -> Unit
+) {
+    val context = LocalContext.current
+    val latestOnRouteSelected by rememberUpdatedState(onRouteSelected)
+    var mapReady by remember { mutableStateOf(false) }
+    var fitBoundsApplied by remember { mutableStateOf(false) }
+    val isDisposed = remember { AtomicBoolean(false) }
+    val mainHandler = remember(context) { Handler(Looper.getMainLooper()) }
+    val webViewHolder = remember { arrayOfNulls<WebView>(1) }
+
+    fun postUiUpdate(update: () -> Unit) {
+        if (isDisposed.get()) return
+        mainHandler.post {
+            if (!isDisposed.get()) update()
+        }
+    }
+
+    LaunchedEffect(mapReady) {
+        if (mapReady) return@LaunchedEffect
+        delay(GOOGLE_MAP_READY_TIMEOUT_MILLIS)
+        if (!mapReady) onMapUnavailable()
+    }
+
+    AndroidView(
+        factory = { viewContext ->
+            try {
+                WebView(viewContext).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    setBackgroundColor(AndroidColor.rgb(18, 18, 18))
+                    addJavascriptInterface(
+                        object {
+                            @JavascriptInterface
+                            fun onRouteSelected(index: Int) {
+                                postUiUpdate { latestOnRouteSelected(index) }
+                            }
+
+                            @JavascriptInterface
+                            fun onMapReady() {
+                                postUiUpdate { mapReady = true }
+                            }
+
+                            @JavascriptInterface
+                            fun onAuthFailure() {
+                                postUiUpdate(onMapUnavailable)
+                            }
+
+                            @JavascriptInterface
+                            fun onMapError() {
+                                postUiUpdate(onMapUnavailable)
+                            }
+                        },
+                        "AndroidMapBridge"
+                    )
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            if (request?.url?.host?.endsWith("maps.googleapis.com") == true) {
+                                postUiUpdate(onMapUnavailable)
+                            }
+                        }
+
+                        override fun onReceivedHttpError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            errorResponse: WebResourceResponse?
+                        ) {
+                            if (request?.url?.host?.endsWith("maps.googleapis.com") == true) {
+                                postUiUpdate(onMapUnavailable)
+                            }
+                        }
+                    }
+                    setOnTouchListener { view, event ->
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN,
+                            MotionEvent.ACTION_POINTER_DOWN,
+                            MotionEvent.ACTION_MOVE ->
+                                view.parent?.requestDisallowInterceptTouchEvent(true)
+                            MotionEvent.ACTION_UP,
+                            MotionEvent.ACTION_CANCEL ->
+                                view.parent?.requestDisallowInterceptTouchEvent(false)
+                        }
+                        false
+                    }
+                    loadDataWithBaseURL(
+                        "https://localhost/",
+                        googleMapsHtml(apiKey),
+                        "text/html",
+                        "UTF-8",
+                        null
+                    )
+                }.also { webViewHolder[0] = it }
+            } catch (_: Throwable) {
+                postUiUpdate(onMapUnavailable)
+                View(viewContext).apply {
+                    setBackgroundColor(AndroidColor.rgb(18, 18, 18))
+                }
+            }
+        },
+        modifier = Modifier.fillMaxSize().clipToBounds(),
+        update = { view ->
+            val webView = view as? WebView ?: return@AndroidView
+            if (!mapReady || isDisposed.get()) return@AndroidView
+            try {
+                val data = googleMapRouteData(
+                    routes = routes,
+                    selectedRouteIndex = selectedRouteIndex,
+                    start = start,
+                    destination = destination,
+                    fitBounds = !fitBoundsApplied
+                )
+                webView.evaluateJavascript("window.updateRoutes($data)", null)
+                fitBoundsApplied = true
+            } catch (_: RuntimeException) {
+                postUiUpdate(onMapUnavailable)
+            }
+        }
+    )
+
+    DisposableEffect(Unit) {
+        onDispose {
+            isDisposed.set(true)
+            val cleanup = Runnable {
+                webViewHolder[0]?.let { webView ->
+                    try {
+                        webView.stopLoading()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        webView.removeJavascriptInterface("AndroidMapBridge")
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        webView.loadUrl("about:blank")
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        (webView.parent as? ViewGroup)?.removeView(webView)
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        webView.destroy()
+                    } catch (_: Throwable) {
+                    }
+                    webViewHolder[0] = null
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                cleanup.run()
+            } else {
+                mainHandler.post(cleanup)
+            }
+        }
+    }
+}
+
 private fun googleMapRouteData(
     routes: List<NavigationRoute>,
     selectedRouteIndex: Int,
@@ -635,28 +693,6 @@ private fun googleMapRouteData(
     )
 }.toString()
 
-@Composable
-private fun MapModeChip(
-    label: String,
-    selected: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit
-) {
-    Surface(
-        modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
-        color = if (selected) Color(0xFF00D4FF) else Color.Transparent,
-        shape = CircleShape
-    ) {
-        Text(
-            text = label,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-            color = if (selected) Color(0xFF071218) else Color.White,
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 1
-        )
-    }
-}
-
 private fun googleMapsHtml(apiKey: String): String {
     val encodedKey = Uri.encode(apiKey)
     return """
@@ -671,7 +707,7 @@ private fun googleMapsHtml(apiKey: String): String {
             }
           </style>
           <script>
-            window.gm_authFailure = function() { AndroidMapBridge.onMapError(); };
+            window.gm_authFailure = function() { AndroidMapBridge.onAuthFailure(); };
             let map;
             let mapReadyReported = false;
             let routeLines = [];
@@ -763,14 +799,14 @@ private fun googleMapsHtml(apiKey: String): String {
         <body>
           <div id="map"></div>
           <script async defer
-            src="https://maps.googleapis.com/maps/api/js?key=$encodedKey&callback=initializeMap"
+            src="https://maps.googleapis.com/maps/api/js?key=$encodedKey&language=en&callback=initializeMap"
             onerror="AndroidMapBridge.onMapError()"></script>
         </body>
         </html>
     """.trimIndent()
 }
 
-private const val GOOGLE_MAP_READY_TIMEOUT_MILLIS = 5_000L
+private const val GOOGLE_MAP_READY_TIMEOUT_MILLIS = 6_000L
 
 private fun createRoutePolyline(
     mapView: MapView,
@@ -779,7 +815,8 @@ private fun createRoutePolyline(
     width: Float,
     routeIndex: Int,
     onRouteSelected: (Int) -> Unit
-): Polyline = Polyline(mapView, true).apply {
+): Polyline = Polyline().apply {
+    infoWindow = null
     setPoints(route.points.map { OsmGeoPoint(it.latitude, it.longitude) })
     val strokeWidth = width * mapView.context.resources.displayMetrics.density
     outlinePaint.color = color

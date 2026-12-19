@@ -147,7 +147,60 @@ class NavProjectionTest {
             route = route
         )
 
-        assertEquals(listOf(102), stubs.map(ScreenSideRoadStub::angle))
+        assertEquals(listOf(85), stubs.map(ScreenSideRoadStub::angle))
+    }
+
+    @Test
+    fun dropsSideRoadsWithInvalidCompassBearings() {
+        val junction = northPoint(100.0)
+        val route = NavigationRoute(
+            points = listOf(northPoint(0.0), northPoint(500.0)),
+            steps = emptyList(),
+            sideRoads = listOf(
+                RouteSideRoad(
+                    latitude = junction.latitude,
+                    longitude = junction.longitude,
+                    relativeAngle = Float.NaN,
+                    compassBearing = Float.NaN
+                )
+            )
+        )
+
+        assertTrue(
+            NavProjection.projectSideRoadStubs(
+                currentLocation = northPoint(0.0),
+                bearingDegrees = 0f,
+                route = route
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun stubAnglesStayFixedToTheirWorldCompassBearing() {
+        val junction = northPoint(100.0)
+        val routePoints = listOf(northPoint(0.0), northPoint(500.0))
+
+        fun projectedAngle(relativeAngle: Float, compassBearing: Float): Int =
+            NavProjection.projectSideRoadStubs(
+                currentLocation = northPoint(0.0),
+                bearingDegrees = 0f,
+                route = NavigationRoute(
+                    points = routePoints,
+                    steps = emptyList(),
+                    sideRoads = listOf(
+                        RouteSideRoad(
+                            latitude = junction.latitude,
+                            longitude = junction.longitude,
+                            relativeAngle = relativeAngle,
+                            compassBearing = compassBearing,
+                        )
+                    )
+                )
+            ).single().angle
+
+        assertEquals(230, projectedAngle(relativeAngle = 3f, compassBearing = 230f))
+        assertEquals(130, projectedAngle(relativeAngle = -3f, compassBearing = 130f))
+        assertEquals(300, projectedAngle(relativeAngle = 40f, compassBearing = 300f))
     }
 
     @Test

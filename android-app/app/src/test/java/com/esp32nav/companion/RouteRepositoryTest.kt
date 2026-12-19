@@ -205,15 +205,19 @@ class RouteRepositoryTest {
         assertEquals("Google • Bike • Traffic", result.route.routeDebugInfo)
         assertEquals("TWO_WHEELER", requestJson.getString("travelMode"))
         assertEquals("TRAFFIC_AWARE", requestJson.getString("routingPreference"))
+        assertEquals("en-US", requestJson.getString("languageCode"))
+        assertEquals("METRIC", requestJson.getString("units"))
         assertTrue(requestJson.getBoolean("computeAlternativeRoutes"))
+        assertTrue(routeRequest.header("X-Goog-FieldMask").orEmpty().contains("routes.description"))
+        assertEquals("en-US,en;q=0.9", routeRequest.header("Accept-Language"))
         assertEquals("test-key", routeRequest.header("X-Goog-Api-Key"))
 
         val enrichedRoute = repository.enrichRouteWithOsrmStubs(result.route)
         assertEquals(
-            listOf(100f, -180f),
+            listOf(100f, -180f, -180f),
             enrichedRoute.sideRoads.map(RouteSideRoad::relativeAngle)
         )
-        assertEquals("2 stubs", enrichedRoute.stubStatus)
+        assertEquals("3 stubs", enrichedRoute.stubStatus)
         val matchRequest = requests.last()
         assertTrue(matchRequest.url.encodedPath.contains("/match/v1/driving/"))
         assertEquals("49;49;49", matchRequest.url.queryParameter("radiuses"))

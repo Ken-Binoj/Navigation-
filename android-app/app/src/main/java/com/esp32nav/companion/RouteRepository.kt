@@ -1,6 +1,7 @@
 package com.esp32nav.companion
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -243,6 +244,8 @@ class RouteRepository(
             }
             put("travelMode", travelMode)
             put("routingPreference", routingPreference)
+            put("languageCode", "en-US")
+            put("units", "METRIC")
             put("computeAlternativeRoutes", intermediates.isEmpty())
             put("polylineQuality", "HIGH_QUALITY")
             put("polylineEncoding", "ENCODED_POLYLINE")
@@ -250,6 +253,7 @@ class RouteRepository(
         val request = Request.Builder()
             .url(GOOGLE_ROUTES_URL)
             .header("Content-Type", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9")
             .header("X-Goog-Api-Key", googleMapsApiKey)
             .header("X-Goog-FieldMask", GOOGLE_FIELD_MASK)
             .post(requestBody)
@@ -397,6 +401,10 @@ class RouteRepository(
         duration.removeSuffix("s").toDoubleOrNull()?.takeIf(Double::isFinite) ?: 0.0
 
     private fun googleRouteSummary(route: JSONObject, routeNumber: Int): String {
+        route.optString("description")
+            .trim()
+            .takeIf(String::isNotBlank)
+            ?.let { return it }
         val instructions = buildList {
             val legs = route.optJSONArray("legs") ?: return@buildList
             for (legIndex in 0 until legs.length()) {
@@ -464,41 +472,50 @@ class RouteRepository(
     )
 
     private suspend fun enrichWithOsrmStubs(points: List<GeoPoint>): StubEnrichment {
-        if (points.size < 2) return StubEnrichment(emptyList(), "0 stubs (No geometry)")
-        val matchPoints = sampleRoutePoints(points, MATCH_SAMPLE_COUNT, SAMPLE_MIN_DISTANCE_METERS)
-        val failures = mutableListOf<Exception>()
-        try {
-            return fetchMatchedSideRoads(points, matchPoints)
-        } catch (error: IOException) {
-            failures += error
-        } catch (error: JSONException) {
-            failures += error
-        }
-
-        delay(ROUTE_FALLBACK_DELAY_MILLIS)
-        val routePoints = sampleRoutePoints(points, ROUTE_SAMPLE_COUNT, SAMPLE_MIN_DISTANCE_METERS)
-        for (server in STUB_ROUTE_SERVERS) {
+        return try {
+            if (points.size < 2) {
+                return StubEnrichment(emptyList(), "0 stubs (No geometry)")
+            }
+            val matchPoints =
+                sampleRoutePoints(points, MATCH_SAMPLE_COUNT, SAMPLE_MIN_DISTANCE_METERS)
+            val failures = mutableListOf<Exception>()
             try {
-                return fetchRouteSideRoads(points, routePoints, server)
-            } catch (error: IOException) {
-                failures += error
-            } catch (error: JSONException) {
+                return fetchMatchedSideRoads(points, matchPoints)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
                 failures += error
             }
+            delay(ROUTE_FALLBACK_DELAY_MILLIS)
+            val routePoints =
+                sampleRoutePoints(points, ROUTE_SAMPLE_COUNT, SAMPLE_MIN_DISTANCE_METERS)
+            for (server in STUB_ROUTE_SERVERS) {
+                try {
+                    return fetchRouteSideRoads(points, routePoints, server)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    failures += error
+                }
+            }
+            val httpFailure = failures.lastOrNull {
+                it.message.orEmpty().startsWith("HTTP ")
+            }
+            val cause = httpFailure ?: failures.lastOrNull()
+            val reason = when {
+                cause?.message.orEmpty().startsWith("HTTP ") ->
+                    cause?.message.orEmpty()
+                cause is SocketTimeoutException ||
+                    cause?.message.orEmpty().contains("timeout", ignoreCase = true) ->
+                    "OSRM busy"
+                else -> "OSRM busy"
+            }
+            StubEnrichment(emptyList(), "0 stubs ($reason)")
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            StubEnrichment(emptyList(), "0 stubs (OSRM busy)")
         }
-        val httpFailure = failures.lastOrNull {
-            it.message.orEmpty().startsWith("HTTP ")
-        }
-        val cause = httpFailure ?: failures.lastOrNull()
-        val reason = when {
-            cause?.message.orEmpty().startsWith("HTTP ") ->
-                cause?.message.orEmpty()
-            cause is SocketTimeoutException ||
-                cause?.message.orEmpty().contains("timeout", ignoreCase = true) ->
-                "OSRM busy"
-            else -> "OSRM busy"
-        }
-        return StubEnrichment(emptyList(), "0 stubs ($reason)")
     }
 
     @Throws(IOException::class, JSONException::class)
@@ -915,18 +932,18 @@ class RouteRepository(
         private const val GOOGLE_ROUTES_URL =
             "https://routes.googleapis.com/directions/v2:computeRoutes"
         private const val GOOGLE_FIELD_MASK =
-            "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline," +
+            "routes.description,routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline," +
                 "routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration," +
                 "routes.legs.steps.navigationInstruction,routes.legs.steps.startLocation," +
                 "routes.legs.steps.endLocation,routes.legs.steps.polyline.encodedPolyline"
-        private const val MATCH_SAMPLE_COUNT = 20
-        private const val ROUTE_SAMPLE_COUNT = 9
+        private const val MATCH_SAMPLE_COUNT = 24
+        private const val ROUTE_SAMPLE_COUNT = 13
         private const val MATCH_RADIUS_METERS = 49
         private const val SAMPLE_MIN_DISTANCE_METERS = 20.0
         private const val ROUTE_FALLBACK_DELAY_MILLIS = 500L
         private const val STUB_HTTP_TIMEOUT_SECONDS = 12L
-        private const val MAX_STUB_ROUTE_DISTANCE_METERS = 40.0
-        private const val INTERSECTION_DEDUPE_METERS = 15.0
+        private const val MAX_STUB_ROUTE_DISTANCE_METERS = 60.0
+        private const val INTERSECTION_DEDUPE_METERS = 10.0
         private const val MAX_ALTERNATIVE_ROUTES = 3
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val SUPPORTED_TRAVEL_MODES =

@@ -3,19 +3,26 @@ package com.esp32nav.companion
 import android.Manifest
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.IntentSender
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.location.Location
+import android.os.Process
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.os.Looper
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -28,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -35,12 +43,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,16 +76,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.esp32nav.companion.ui.theme.NAV_PrototypeTheme
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.LocationSettingsRequest
 import com.google.android.gms.location.Priority
+import com.google.android.gms.common.api.ResolvableApiException
 import com.google.android.gms.tasks.CancellationTokenSource
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
@@ -90,20 +106,65 @@ import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.system.exitProcess
 
 internal data class ShareRequest(val id: Int, val text: String)
+
+private data class PendingGpsShare(
+    val requestId: Int,
+    val requestText: String,
+    val destination: SharedDestination
+)
+
+private const val CRASH_PREFERENCES = "ble_nav_preferences"
+private const val LAST_CRASH_TRACE_KEY = "last_crash_trace"
+private const val MAX_CRASH_TRACE_LENGTH = 4_000
+private val crashHandlerInstalled = AtomicBoolean(false)
 
 class MainActivity : ComponentActivity() {
     internal var shareRequest by mutableStateOf<ShareRequest?>(null)
         private set
     private var nextShareRequestId = 0
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashLogHandler()
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = AndroidColor.rgb(9, 11, 16)
+        window.navigationBarColor = AndroidColor.rgb(9, 11, 16)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         receiveShareIntent(intent)
         setContent {
             NAV_PrototypeTheme(dynamicColor = false) {
                 NavigationScreen()
+            }
+        }
+    }
+
+    private fun installCrashLogHandler() {
+        if (!crashHandlerInstalled.compareAndSet(false, true)) return
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                getSharedPreferences(CRASH_PREFERENCES, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(
+                        LAST_CRASH_TRACE_KEY,
+                        Log.getStackTraceString(throwable).take(MAX_CRASH_TRACE_LENGTH)
+                    )
+                    .commit()
+            } finally {
+                if (previousHandler != null) {
+                    previousHandler.uncaughtException(thread, throwable)
+                } else {
+                    Process.killProcess(Process.myPid())
+                    exitProcess(10)
+                }
             }
         }
     }
@@ -130,6 +191,16 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun NavigationScreen() {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val crashPreferences = remember {
+        context.getSharedPreferences(CRASH_PREFERENCES, Context.MODE_PRIVATE)
+    }
+    var lastCrashTrace by rememberSaveable {
+        mutableStateOf(
+            crashPreferences.getString(LAST_CRASH_TRACE_KEY, "")
+                ?.takeIf(String::isNotBlank)
+        )
+    }
     val scope = rememberCoroutineScope()
     val routeRepository = remember { RouteRepository() }
     val shareParser = remember { GoogleMapsShareParser(context) }
@@ -142,6 +213,9 @@ private fun NavigationScreen() {
     val bleError by bleClient.lastError.collectAsState()
     val locationClient = remember { LocationServices.getFusedLocationProviderClient(context) }
     val shareRequest = (context as? MainActivity)?.shareRequest
+    var pendingSharedText by rememberSaveable {
+        mutableStateOf(shareRequest?.text)
+    }
 
     var route by remember { mutableStateOf(RouteRepository.FALLBACK_ROUTE) }
     var availableRoutes by remember { mutableStateOf(listOf(RouteRepository.FALLBACK_ROUTE)) }
@@ -188,6 +262,9 @@ private fun NavigationScreen() {
     var retryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingPermissionAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingPermissionSet by remember { mutableStateOf(emptyList<String>()) }
+    var pendingGpsShare by remember { mutableStateOf<PendingGpsShare?>(null) }
+    var gpsRouteContinuation by remember { mutableStateOf<PendingGpsShare?>(null) }
+    var gpsPromptDestination by remember { mutableStateOf<SharedDestination?>(null) }
     var pendingBluetoothAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     val routeMatcher = remember(
@@ -245,6 +322,27 @@ private fun NavigationScreen() {
                 "Notifications are disabled; navigation will continue without a visible notification."
         }
         action?.invoke()
+    }
+
+    val locationSettingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val pending = pendingGpsShare
+        if (pending != null &&
+            (context as? MainActivity)?.shareRequest?.id == pending.requestId
+        ) {
+            if (result.resultCode == Activity.RESULT_OK) {
+                pendingGpsShare = null
+                gpsPromptDestination = null
+                permissionMessage = null
+                gpsRouteContinuation = pending
+            } else {
+                gpsPromptDestination = pending.destination
+                permissionMessage = GPS_OFF_MESSAGE
+                routeMessage = GPS_OFF_MESSAGE
+                isResolvingSharedRoute = false
+            }
+        }
     }
 
     fun withPermissions(permissions: List<String>, action: () -> Unit) {
@@ -448,49 +546,31 @@ private fun NavigationScreen() {
             routeLoaded = false
             retryAction = null
             routeMessage = "Getting current location…"
+            var fetchingLocation = true
             try {
-                val location = try {
-                    getCurrentLocation(locationClient)
-                } catch (error: com.google.android.gms.common.api.ApiException) {
-                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
-                    routeMessage = "Failed getting current location: ${error.describeFailure()}"
-                    retryAction = { loadSharedRoute(destination) }
-                    return@launch
-                } catch (error: IOException) {
-                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
-                    routeMessage = "Failed getting current location: ${error.describeFailure()}"
-                    retryAction = { loadSharedRoute(destination) }
-                    return@launch
-                } catch (error: SecurityException) {
-                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
-                    routeMessage = "Failed getting current location: ${error.describeFailure()}"
-                    retryAction = { loadSharedRoute(destination) }
+                val cancellationTokenSource = CancellationTokenSource()
+                val location = withTimeoutOrNull(LOCATION_LOOKUP_TIMEOUT_MILLIS) {
+                    getCurrentLocation(locationClient, cancellationTokenSource)
+                }
+                if (location == null) {
+                    cancellationTokenSource.cancel()
+                    if (requestGeneration == sharedRouteRequestGeneration) {
+                        routeMessage = GPS_FIX_UNAVAILABLE_MESSAGE
+                        retryAction = { loadSharedRoute(destination, travelMode) }
+                    }
                     return@launch
                 }
                 if (requestGeneration != sharedRouteRequestGeneration) return@launch
                 val start = GeoPoint(location.latitude, location.longitude)
+                fetchingLocation = false
                 routeMessage = "Fetching route…"
-                val result = try {
-                    routeRepository.fetchDrivingRoute(
-                        start = start,
-                        destination = GeoPoint(destination.lat, destination.lon),
-                        useFallbackOnError = false,
-                        intermediates = destination.waypoints,
-                        travelMode = travelMode
-                    )
-                } catch (error: JSONException) {
-                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
-                    routeMessage = "OSRM route failed: invalid response (${error.describeFailure()})"
-                    retryAction = { loadSharedRoute(destination) }
-                    return@launch
-                } catch (error: IOException) {
-                    if (requestGeneration != sharedRouteRequestGeneration) return@launch
-                    routeMessage = error.message?.takeIf {
-                        it.startsWith("OSRM route failed:")
-                    } ?: "OSRM route failed: ${error.describeFailure()}"
-                    retryAction = { loadSharedRoute(destination) }
-                    return@launch
-                }
+                val result = routeRepository.fetchDrivingRoute(
+                    start = start,
+                    destination = GeoPoint(destination.lat, destination.lon),
+                    useFallbackOnError = false,
+                    intermediates = destination.waypoints,
+                    travelMode = travelMode
+                )
                 if (requestGeneration != sharedRouteRequestGeneration) return@launch
                 availableRoutes = result.routes
                 selectedRouteIndex = 0
@@ -507,6 +587,18 @@ private fun NavigationScreen() {
                 routeMessage =
                     "${route.sourceLabel} route loaded · ${formatRouteDistance(route.totalDistanceMeters)}"
                 retryAction = null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (requestGeneration == sharedRouteRequestGeneration) {
+                    routeMessage = if (fetchingLocation) {
+                        GPS_FIX_UNAVAILABLE_MESSAGE
+                    } else {
+                        error.message?.takeIf(String::isNotBlank)
+                            ?: "Failed fetching route."
+                    }
+                    retryAction = { loadSharedRoute(destination, travelMode) }
+                }
             } finally {
                 if (requestGeneration == sharedRouteRequestGeneration) {
                     isResolvingSharedRoute = false
@@ -518,9 +610,72 @@ private fun NavigationScreen() {
         }
     }
 
+    fun showGpsUnavailable(pending: PendingGpsShare) {
+        pendingGpsShare = pending
+        gpsPromptDestination = pending.destination
+        permissionMessage = GPS_OFF_MESSAGE
+        routeMessage = GPS_OFF_MESSAGE
+        isResolvingSharedRoute = false
+    }
+
+    fun checkLocationSettingsForSharedRoute(
+        request: ShareRequest,
+        destination: SharedDestination
+    ) {
+        pendingSharedText = request.text
+        isResolvingSharedRoute = true
+        routeMessage = "Checking device location…"
+        permissionMessage = null
+        val pending = PendingGpsShare(request.id, request.text, destination)
+        val settingsRequest = LocationSettingsRequest.Builder()
+            .addLocationRequest(
+                LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2_000L).build()
+            )
+            .build()
+        try {
+            LocationServices.getSettingsClient(context)
+                .checkLocationSettings(settingsRequest)
+                .addOnSuccessListener {
+                    if ((context as? MainActivity)?.shareRequest?.id != request.id) {
+                        return@addOnSuccessListener
+                    }
+                    pendingGpsShare = null
+                    gpsPromptDestination = null
+                    permissionMessage = null
+                    loadSharedRoute(destination)
+                }
+                .addOnFailureListener { error ->
+                    if ((context as? MainActivity)?.shareRequest?.id != request.id) {
+                        return@addOnFailureListener
+                    }
+                    val resolvableError = error as? ResolvableApiException
+                    if (resolvableError == null) {
+                        showGpsUnavailable(pending)
+                        return@addOnFailureListener
+                    }
+                    pendingGpsShare = pending
+                    gpsPromptDestination = destination
+                    routeMessage = "Turn on device location to continue…"
+                    try {
+                        locationSettingsLauncher.launch(
+                            IntentSenderRequest.Builder(resolvableError.resolution).build()
+                        )
+                    } catch (_: IntentSender.SendIntentException) {
+                        showGpsUnavailable(pending)
+                    }
+                }
+        } catch (_: SecurityException) {
+            showGpsUnavailable(pending)
+        }
+    }
+
     fun resolveSharedRequest(request: ShareRequest) {
+        pendingSharedText = request.text
         scope.launch {
             isResolvingSharedRoute = true
+            pendingGpsShare = null
+            gpsRouteContinuation = null
+            gpsPromptDestination = null
             retryAction = null
             placeNameResolver.reset()
             currentPlaceName = RouteRepository.FALLBACK_PLACE_NAME
@@ -530,23 +685,21 @@ private fun NavigationScreen() {
             routeLoaded = false
             routeMessage = "Resolving destination…"
             try {
-                val destination = shareParser.resolve(request.text)
+                val destination = shareParser.resolve(pendingSharedText ?: request.text)
                 sharedDestination = destination
                 withPermissions(locationPermissions()) {
-                    loadSharedRoute(destination)
+                    checkLocationSettingsForSharedRoute(request, destination)
                 }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: DestinationResolutionException) {
-                isResolvingSharedRoute = false
                 routeMessage = error.message ?: "Failed resolving Maps destination."
                 retryAction = { resolveSharedRequest(request) }
-            } catch (error: IOException) {
-                isResolvingSharedRoute = false
+            } catch (error: Exception) {
                 routeMessage = "Failed resolving Maps destination: ${error.describeFailure()}"
                 retryAction = { resolveSharedRequest(request) }
-            } catch (error: SecurityException) {
+            } finally {
                 isResolvingSharedRoute = false
-                routeMessage = "Location permission is required: ${error.describeFailure()}"
-                retryAction = { resolveSharedRequest(request) }
             }
         }
     }
@@ -592,8 +745,18 @@ private fun NavigationScreen() {
         }
     }
 
+    LaunchedEffect(gpsRouteContinuation?.requestId) {
+        val pending = gpsRouteContinuation ?: return@LaunchedEffect
+        gpsRouteContinuation = null
+        delay(500L)
+        if ((context as? MainActivity)?.shareRequest?.id == pending.requestId) {
+            loadSharedRoute(pending.destination)
+        }
+    }
+
     LaunchedEffect(shareRequest?.id) {
         val request = shareRequest ?: return@LaunchedEffect
+        pendingSharedText = request.text
         resolveSharedRequest(request)
     }
 
@@ -1059,6 +1222,7 @@ private fun NavigationScreen() {
         } else Column(
             modifier = Modifier
                 .fillMaxSize()
+                .safeDrawingPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -1234,7 +1398,7 @@ private fun NavigationScreen() {
                         fontSize = 10.sp
                     )
                     Text(
-                        text = "Build #15",
+                        text = "Build #19",
                         color = Color(0xFF657181),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 9.sp
@@ -1435,8 +1599,66 @@ private fun NavigationScreen() {
                         fontSize = 11.sp
                     )
                 }
+            if (gpsPromptDestination != null && pendingGpsShare != null) {
+                Button(
+                    onClick = {
+                        pendingGpsShare?.let { pending ->
+                            checkLocationSettingsForSharedRoute(
+                                ShareRequest(pending.requestId, pending.requestText),
+                                pending.destination
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    Text("Retry Location Check")
+                }
+            }
             Spacer(Modifier.height(8.dp))
         }
+    }
+
+    lastCrashTrace?.let { trace ->
+        AlertDialog(
+            onDismissRequest = {
+                crashPreferences.edit().remove(LAST_CRASH_TRACE_KEY).apply()
+                lastCrashTrace = null
+            },
+            title = { Text(CRASH_LOG_TITLE) },
+            text = {
+                Text(
+                    text = trace,
+                    modifier = Modifier
+                        .height(320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    color = Color(0xFFD0D7DE),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboardManager.setPrimaryClip(
+                        ClipData.newPlainText(CRASH_LOG_TITLE, trace)
+                    )
+                }) {
+                    Text("Copy")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    crashPreferences.edit().remove(LAST_CRASH_TRACE_KEY).apply()
+                    lastCrashTrace = null
+                }) {
+                    Text("Dismiss")
+                }
+            },
+            containerColor = Color(0xFF121820),
+            titleContentColor = Color.White,
+            textContentColor = Color(0xFFD0D7DE)
+        )
     }
 }
 
@@ -1526,35 +1748,45 @@ private fun arePermissionsGranted(context: Context, permissions: List<String>): 
     permissions.all { permissionGranted(context, it) }
 
 private suspend fun getCurrentLocation(
-    locationClient: com.google.android.gms.location.FusedLocationProviderClient
-): Location = suspendCancellableCoroutine { continuation ->
-    val cancellationToken = CancellationTokenSource()
-    continuation.invokeOnCancellation { cancellationToken.cancel() }
-    try {
-        locationClient.getCurrentLocation(
-            Priority.PRIORITY_HIGH_ACCURACY,
-            cancellationToken.token
-        ).addOnSuccessListener { location ->
-            if (continuation.isActive) {
-                if (location != null) {
-                    continuation.resume(location)
-                } else {
-                    continuation.resumeWithException(
-                        IOException("No current GPS location is available.")
-                    )
+    locationClient: com.google.android.gms.location.FusedLocationProviderClient,
+    cancellationTokenSource: CancellationTokenSource
+): Location? {
+    val lastLocation = suspendCancellableCoroutine<Location?> { continuation ->
+        try {
+            locationClient.lastLocation
+                .addOnSuccessListener { location ->
+                    if (continuation.isActive) continuation.resume(location)
                 }
-            }
-        }.addOnFailureListener { error ->
-            if (continuation.isActive) {
-                continuation.resumeWithException(error)
-            }
+                .addOnFailureListener { error ->
+                    if (continuation.isActive) continuation.resumeWithException(error)
+                }
+        } catch (error: Exception) {
+            if (continuation.isActive) continuation.resumeWithException(error)
         }
-    } catch (error: SecurityException) {
-        if (continuation.isActive) {
-            continuation.resumeWithException(error)
+    }
+    if (lastLocation != null) return lastLocation
+
+    return suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancellationTokenSource.cancel() }
+        try {
+            locationClient.getCurrentLocation(
+                Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+                cancellationTokenSource.token
+            ).addOnSuccessListener { location ->
+                if (continuation.isActive) continuation.resume(location)
+            }.addOnFailureListener { error ->
+                if (continuation.isActive) continuation.resumeWithException(error)
+            }
+        } catch (error: Exception) {
+            if (continuation.isActive) continuation.resumeWithException(error)
         }
     }
 }
+
+private const val LOCATION_LOOKUP_TIMEOUT_MILLIS = 10_000L
+private const val GPS_FIX_UNAVAILABLE_MESSAGE =
+    "Could not get GPS fix — move near a window or tap Retry"
+private const val CRASH_LOG_TITLE = "Last Crash Report"
 
 private fun formatRouteDistance(distanceMeters: Double): String =
     if (distanceMeters < 1_000.0) {
@@ -1564,6 +1796,7 @@ private fun formatRouteDistance(distanceMeters: Double): String =
     }
 
 private const val STUB_ENRICHMENT_DEBOUNCE_MILLIS = 400L
+private const val GPS_OFF_MESSAGE = "GPS is off — turn on Location to route from here"
 private const val OFF_ROUTE_DISTANCE_METERS = 45.0
 private const val OFF_ROUTE_DURATION_MILLIS = 3_000L
 private const val REROUTE_COOLDOWN_MILLIS = 10_000L

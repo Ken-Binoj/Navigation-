@@ -240,13 +240,33 @@ class NavForegroundService : Service() {
                     intermediates = intermediatePoints,
                     travelMode = travelMode
                 )
-                activeRoute = result.routes.firstOrNull() ?: result.route
+                val reroutedRoute = result.routes.firstOrNull() ?: result.route
+                activeRoute = reroutedRoute
                 routeMatcher.reset()
                 payloadSmoother = NavProjection.RoutePayloadSmoother()
                 offRouteSinceMillis = 0L
                 updateReroutingState(false)
-                publishRoute(activeRoute!!, "Reroute complete")
+                publishRoute(reroutedRoute, "Reroute complete")
                 sendLatestPayload()
+                if (reroutedRoute.sourceLabel.startsWith("Google") &&
+                    reroutedRoute.stubStatus == RouteRepository.LOADING_STUB_STATUS
+                ) {
+                    serviceScope.launch {
+                        try {
+                            val enrichedRoute =
+                                routeRepository.enrichRouteWithOsrmStubs(reroutedRoute)
+                            if (activeRoute === reroutedRoute) {
+                                activeRoute = enrichedRoute
+                                publishRoute(enrichedRoute, "Reroute stubs updated")
+                                sendLatestPayload()
+                            }
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            publishStatus("Reroute stub enrichment failed")
+                        }
+                    }
+                }
             } catch (error: IOException) {
                 publishStatus(error.message?.takeIf {
                     it.startsWith("OSRM route failed:")
@@ -466,7 +486,7 @@ class NavForegroundService : Service() {
         private const val OFF_ROUTE_DISTANCE_METERS = 45.0
         private const val MAX_REROUTE_ACCURACY_METERS = 40f
         private const val OFF_ROUTE_DURATION_MILLIS = 3_000L
-        private const val REROUTE_COOLDOWN_MILLIS = 10_000L
+        private const val REROUTE_COOLDOWN_MILLIS = 15_000L
         private const val ARRIVAL_RADIUS_METERS = 20.0
         private const val KEEPALIVE_INTERVAL_MILLIS = 2_500L
     }

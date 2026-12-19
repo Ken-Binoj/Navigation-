@@ -8,7 +8,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sign
 import kotlin.math.sqrt
 import java.util.Locale
 
@@ -58,7 +57,6 @@ object NavProjection {
     private const val MAX_SIDE_ROAD_STUBS = 6
     private const val STUB_POSITION_ALPHA = 0.45
     private const val STUB_ANGLE_ALPHA = 0.20f
-    private const val MACRO_TANGENT_HALF_SPAN_PIXELS = 15.0
     private const val SIMPLIFICATION_TOLERANCE_PIXELS = 1.5
     private const val ROUTE_SMOOTHING_ALPHA = 0.24
     private const val ROUTE_RESET_DISTANCE_PIXELS = 80.0
@@ -583,62 +581,52 @@ object NavProjection {
         smoothedStubState: MutableMap<Int, SmoothedStub>? = null
     ): List<ScreenSideRoadStub> {
         if (route.sideRoads.isEmpty()) return emptyList()
+        if (!bearingDegrees.isFinite() || !lookaheadRadiusMeters.isFinite()) return emptyList()
         val renderedCurve = sampleRoundedRouteCurve(renderedRoutePoints)
         if (renderedCurve.size < 2) return emptyList()
         val pixelsPerMeter =
             USABLE_FORWARD_HEIGHT_PIXELS / lookaheadRadiusMeters.coerceAtLeast(1.0)
         val bearingRadians = Math.toRadians(bearingDegrees.toDouble())
         val candidates = route.sideRoads.mapNotNull { sideRoad ->
-            if (!sideRoad.latitude.isFinite() || !sideRoad.longitude.isFinite() ||
-                !sideRoad.relativeAngle.isFinite() || !sideRoad.compassBearing.isFinite()
-            ) {
-                return@mapNotNull null
-            }
-            val roadPoint = GeoPoint(sideRoad.latitude, sideRoad.longitude)
-            val (east, north) = localMeters(currentLocation, roadPoint)
-            val rightMeters = east * cos(bearingRadians) - north * sin(bearingRadians)
-            val forwardMeters = east * sin(bearingRadians) + north * cos(bearingRadians)
-            val projectedX = 120.0 + rightMeters * pixelsPerMeter
-            val projectedY = 185.0 - forwardMeters * pixelsPerMeter
-            if (projectedX !in 20.0..220.0 || projectedY !in 75.0..215.0) {
-                return@mapNotNull null
-            }
-            val snapped = closestPointOnCurve(
-                ScreenCoordinate(projectedX, projectedY),
-                renderedCurve
-            ) ?: return@mapNotNull null
-            if (hypot(projectedX - snapped.point.x, projectedY - snapped.point.y) > 45.0) {
-                return@mapNotNull null
-            }
-            val macroRoadAngle = macroRoadAngleAt(
-                renderedCurve,
-                snapped.distanceAlongCurve,
-                snapped.routeAngle
-            )
-            val baseAngle = normalizeBearing(sideRoad.compassBearing - bearingDegrees)
-            val diff = normalizeSignedAngle(baseAngle - macroRoadAngle)
-            val relativeSign = sign(sideRoad.relativeAngle)
-            val screenAngle = if (
-                (relativeSign > 0f && diff < 0f) ||
-                (relativeSign < 0f && diff > 0f)
-            ) {
-                normalizeBearing(
-                    macroRoadAngle +
-                        relativeSign * max(12f, abs(sideRoad.relativeAngle))
+            try {
+                if (!sideRoad.latitude.isFinite() || !sideRoad.longitude.isFinite() ||
+                    !sideRoad.relativeAngle.isFinite() || !sideRoad.compassBearing.isFinite()
+                ) {
+                    return@mapNotNull null
+                }
+                val roadPoint = GeoPoint(sideRoad.latitude, sideRoad.longitude)
+                val (east, north) = localMeters(currentLocation, roadPoint)
+                val rightMeters = east * cos(bearingRadians) - north * sin(bearingRadians)
+                val forwardMeters = east * sin(bearingRadians) + north * cos(bearingRadians)
+                val projectedX = 120.0 + rightMeters * pixelsPerMeter
+                val projectedY = 185.0 - forwardMeters * pixelsPerMeter
+                if (projectedX !in 20.0..220.0 || projectedY !in 75.0..215.0) {
+                    return@mapNotNull null
+                }
+                val snapped = closestPointOnCurve(
+                    ScreenCoordinate(projectedX, projectedY),
+                    renderedCurve
+                ) ?: return@mapNotNull null
+                if (hypot(projectedX - snapped.point.x, projectedY - snapped.point.y) > 28.0) {
+                    return@mapNotNull null
+                }
+                val screenAngle = (
+                    (sideRoad.compassBearing - bearingDegrees) % 360f +
+                        360f
+                    ) % 360f
+                val x = snapped.point.x
+                val y = snapped.point.y
+                if (x !in 20.0..220.0 || y !in 75.0..215.0) return@mapNotNull null
+                StubCandidate(
+                    id = sideRoad.id,
+                    x = x,
+                    y = y,
+                    angle = screenAngle,
+                    distanceMeters = distanceMeters(currentLocation, roadPoint)
                 )
-            } else {
-                baseAngle
+            } catch (_: RuntimeException) {
+                null
             }
-            val x = snapped.point.x
-            val y = snapped.point.y
-            if (x !in 20.0..220.0 || y !in 75.0..215.0) return@mapNotNull null
-            StubCandidate(
-                id = sideRoad.id,
-                x = x,
-                y = y,
-                angle = screenAngle,
-                distanceMeters = distanceMeters(currentLocation, roadPoint)
-            )
         }.sortedBy(StubCandidate::distanceMeters)
 
         val visible = mutableListOf<ScreenSideRoadStub>()
@@ -754,7 +742,6 @@ object NavProjection {
     ): CurveSnap? {
         var closest: CurveSnap? = null
         var closestDistance = Double.POSITIVE_INFINITY
-        var distanceBeforeSegment = 0.0
         for (index in 1 until curve.size) {
             val start = curve[index - 1]
             val end = curve[index]
@@ -762,7 +749,6 @@ object NavProjection {
             val deltaY = end.y - start.y
             val segmentLengthSquared = deltaX * deltaX + deltaY * deltaY
             if (segmentLengthSquared == 0.0) continue
-            val segmentLength = sqrt(segmentLengthSquared)
             val fraction = (
                 ((target.x - start.x) * deltaX + (target.y - start.y) * deltaY) /
                     segmentLengthSquared
@@ -775,62 +761,11 @@ object NavProjection {
             if (distance < closestDistance) {
                 closestDistance = distance
                 closest = CurveSnap(
-                    point = point,
-                    routeAngle = normalizeBearing(
-                        Math.toDegrees(atan2(deltaX, -deltaY)).toFloat()
-                    ),
-                    distanceAlongCurve = distanceBeforeSegment + segmentLength * fraction
+                    point = point
                 )
             }
-            distanceBeforeSegment += segmentLength
         }
         return closest
-    }
-
-    private fun macroRoadAngleAt(
-        curve: List<ScreenCoordinate>,
-        distanceAlongCurve: Double,
-        fallbackAngle: Float
-    ): Float {
-        val before = pointAtCurveDistance(
-            curve,
-            distanceAlongCurve - MACRO_TANGENT_HALF_SPAN_PIXELS
-        )
-        val after = pointAtCurveDistance(
-            curve,
-            distanceAlongCurve + MACRO_TANGENT_HALF_SPAN_PIXELS
-        )
-        val deltaX = after.x - before.x
-        val deltaY = after.y - before.y
-        if (hypot(deltaX, deltaY) < 1e-6) return fallbackAngle
-        return normalizeBearing(Math.toDegrees(atan2(deltaX, -deltaY)).toFloat())
-    }
-
-    private fun pointAtCurveDistance(
-        curve: List<ScreenCoordinate>,
-        distance: Double
-    ): ScreenCoordinate {
-        if (curve.size < 2) return curve.firstOrNull() ?: ScreenCoordinate(0.0, 0.0)
-        val targetDistance = distance.coerceAtLeast(0.0)
-        var traversed = 0.0
-        for (index in 1 until curve.size) {
-            val start = curve[index - 1]
-            val end = curve[index]
-            val deltaX = end.x - start.x
-            val deltaY = end.y - start.y
-            val segmentLength = hypot(deltaX, deltaY)
-            if (segmentLength == 0.0) continue
-            if (targetDistance <= traversed + segmentLength) {
-                val fraction = ((targetDistance - traversed) / segmentLength)
-                    .coerceIn(0.0, 1.0)
-                return ScreenCoordinate(
-                    start.x + deltaX * fraction,
-                    start.y + deltaY * fraction
-                )
-            }
-            traversed += segmentLength
-        }
-        return curve.last()
     }
 
     private fun normalizeSignedAngle(degrees: Float): Float =
@@ -1176,9 +1111,7 @@ object NavProjection {
     private data class ScreenCoordinate(val x: Double, val y: Double)
 
     private data class CurveSnap(
-        val point: ScreenCoordinate,
-        val routeAngle: Float,
-        val distanceAlongCurve: Double
+        val point: ScreenCoordinate
     )
 
     private data class VisibleRoute(
